@@ -2,7 +2,7 @@ module github.com/beeper/tumblr-dms
 
 go 1.26.0
 
-toolchain go1.26.7
+toolchain go1.27.4
 
 tool go.mau.fi/util/cmd/maubuild
 
