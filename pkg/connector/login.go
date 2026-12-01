@@ -760,7 +760,7 @@ func (tl *TumblrLogin) finishAuthentication(ctx context.Context, client *tumblr.
 			overrideMeta = rawMeta.clone()
 		}
 		if overrideMeta == nil || !validRemoteID(strings.TrimSpace(overrideMeta.SelectedBlogUUID)) {
-			return nil, tumblrReauthMismatchError("The saved Tumblr blog is missing its exact account ID. Remove it and connect it again.")
+			return nil, tumblrReauthMismatchError("The saved Tumblr blog is missing its exact account ID. Remove it and connect it again.", mautrix.LoginErrorKindInternal)
 		}
 		blog, err := selectedBlogFromCurrentUser(userInfo, overrideMeta)
 		if errors.Is(err, errSelectedBlogCannotMessage) {
@@ -768,7 +768,11 @@ func (tl *TumblrLogin) finishAuthentication(ctx context.Context, client *tumblr.
 			return nil, tumblrNoMessagingBlogError()
 		} else if err != nil {
 			tl.logValidationError(err)
-			return nil, tumblrReauthMismatchError("This sign-in does not include the same Tumblr blog. Sign in to the account that owns the saved blog.")
+			var kind mautrix.LoginErrorKind
+			if errors.Is(err, errSelectedBlogUnavailable) {
+				kind = mautrix.LoginErrorKindUserInput
+			}
+			return nil, tumblrReauthMismatchError("This sign-in does not include the same Tumblr blog. Sign in to the account that owns the saved blog.", kind)
 		}
 		return tl.completeLogin(ctx, client, userInfo, blog)
 	}
@@ -824,7 +828,7 @@ func (tl *TumblrLogin) completeLogin(ctx context.Context, client *tumblr.Client,
 		loginID = tumblrid.MakeUserLoginID(blog.Name)
 	}
 	if tl.override != nil && loginID != tl.override.ID {
-		return nil, tumblrReauthMismatchError("This sign-in returned a different Tumblr blog. Sign in to the account that owns the saved blog.")
+		return nil, tumblrReauthMismatchError("This sign-in returned a different Tumblr blog. Sign in to the account that owns the saved blog.", mautrix.LoginErrorKindUserInput)
 	}
 	var conflictingLogin *bridgev2.UserLogin
 	if replacementLogin == nil {
@@ -992,9 +996,10 @@ func tumblrLoginValidationError(err error) error {
 		mapped = tumblrLoginUnavailableError()
 	case tumblr.IsAuthError(err):
 		mapped = bridgev2.RespError{
-			ErrCode:    "FI.MAU.TUMBLRDMS.BAD_CREDENTIALS",
-			Err:        "Tumblr couldn't verify this sign-in. Check your credentials and try again.",
-			StatusCode: http.StatusUnauthorized,
+			ErrCode:        "FI.MAU.TUMBLRDMS.BAD_CREDENTIALS",
+			Err:            "Tumblr couldn't verify this sign-in. Check your credentials and try again.",
+			StatusCode:     http.StatusUnauthorized,
+			LoginErrorKind: mautrix.LoginErrorKindUserInput,
 		}
 	case tumblr.IsIncompleteSession(err):
 		mapped = tumblrIncompleteLoginError()
@@ -1015,30 +1020,33 @@ func tumblrLoginUnavailableError() error {
 }
 
 func tumblrRateLimitedError() error {
-	return bridgev2.RespError(mautrix.MLimitExceeded.WithMessage("Tumblr temporarily limited sign-in attempts. Wait a few minutes and try again.").WithStatus(http.StatusBadRequest))
+	return bridgev2.RespError(mautrix.MLimitExceeded.WithMessage("Tumblr temporarily limited sign-in attempts. Wait a few minutes and try again.").WithStatus(http.StatusBadRequest)).WithLoginErrorKind(mautrix.LoginErrorKindRemoteLimit)
 }
 
 func tumblrPasswordResetRequiredError() error {
 	return bridgev2.RespError{
-		ErrCode:    "FI.MAU.TUMBLRDMS.PASSWORD_RESET_REQUIRED",
-		Err:        "Tumblr requires this account's password to be reset before it can sign in.",
-		StatusCode: http.StatusForbidden,
+		ErrCode:        "FI.MAU.TUMBLRDMS.PASSWORD_RESET_REQUIRED",
+		Err:            "Tumblr requires this account's password to be reset before it can sign in.",
+		StatusCode:     http.StatusForbidden,
+		LoginErrorKind: mautrix.LoginErrorKindUserAccount,
 	}
 }
 
 func tumblrConsentRequiredError() error {
 	return bridgev2.RespError{
-		ErrCode:    "FI.MAU.TUMBLRDMS.CONSENT_REQUIRED",
-		Err:        "Tumblr needs you to accept its privacy and advertising consent first. Open tumblr.com in a web browser, sign in, accept the consent prompt, then try again.",
-		StatusCode: http.StatusForbidden,
+		ErrCode:        "FI.MAU.TUMBLRDMS.CONSENT_REQUIRED",
+		Err:            "Tumblr needs you to accept its privacy and advertising consent first. Open tumblr.com in a web browser, sign in, accept the consent prompt, then try again.",
+		StatusCode:     http.StatusForbidden,
+		LoginErrorKind: mautrix.LoginErrorKindUserAccount,
 	}
 }
 
 func tumblrAccountPendingDeletionError() error {
 	return bridgev2.RespError{
-		ErrCode:    "FI.MAU.TUMBLRDMS.ACCOUNT_PENDING_DELETION",
-		Err:        "This Tumblr account is pending deletion and can't be connected.",
-		StatusCode: http.StatusForbidden,
+		ErrCode:        "FI.MAU.TUMBLRDMS.ACCOUNT_PENDING_DELETION",
+		Err:            "This Tumblr account is pending deletion and can't be connected.",
+		StatusCode:     http.StatusForbidden,
+		LoginErrorKind: mautrix.LoginErrorKindUserAccount,
 	}
 }
 
@@ -1052,17 +1060,19 @@ func tumblrIncompleteLoginError() error {
 
 func tumblrNoMessagingBlogError() error {
 	return bridgev2.RespError{
-		ErrCode:    "FI.MAU.TUMBLRDMS.NO_MESSAGING_BLOG",
-		Err:        "This Tumblr account didn't return a blog that can use private messages.",
-		StatusCode: http.StatusForbidden,
+		ErrCode:        "FI.MAU.TUMBLRDMS.NO_MESSAGING_BLOG",
+		Err:            "This Tumblr account didn't return a blog that can use private messages.",
+		StatusCode:     http.StatusForbidden,
+		LoginErrorKind: mautrix.LoginErrorKindUserAccount,
 	}
 }
 
-func tumblrReauthMismatchError(message string) error {
+func tumblrReauthMismatchError(message string, kind mautrix.LoginErrorKind) error {
 	return bridgev2.RespError{
-		ErrCode:    "FI.MAU.TUMBLRDMS.REAUTH_ACCOUNT_MISMATCH",
-		Err:        message,
-		StatusCode: http.StatusConflict,
+		ErrCode:        "FI.MAU.TUMBLRDMS.REAUTH_ACCOUNT_MISMATCH",
+		Err:            message,
+		StatusCode:     http.StatusConflict,
+		LoginErrorKind: kind,
 	}
 }
 
