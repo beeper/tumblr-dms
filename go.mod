@@ -1,8 +1,8 @@
 module github.com/beeper/tumblr-dms
 
-go 1.26.0
+go 1.27.0
 
-toolchain go1.26.7
+toolchain go1.27.4
 
 tool go.mau.fi/util/cmd/maubuild
 
@@ -16,7 +16,7 @@ require (
 	golang.org/x/sys v0.50.0
 	google.golang.org/protobuf v1.36.12
 	gopkg.in/yaml.v3 v3.0.1
-	maunium.net/go/mautrix v0.33.1-0.20261124181705-cd9fbdda8ed9
+	maunium.net/go/mautrix v0.33.1-0.20261201134405-8ab817763b0e
 )
 
 require (

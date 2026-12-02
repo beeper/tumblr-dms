@@ -156,5 +156,5 @@ func wrapTumblrRespError(err error) error {
 }
 
 func tumblrLoginSessionExpiredError() error {
-	return bridgev2.RespError(mautrix.MBadState.WithMessage("This Tumblr sign-in expired. Start signing in again.").WithStatus(http.StatusBadRequest))
+	return bridgev2.RespError(mautrix.MBadState.WithMessage("This Tumblr sign-in expired. Start signing in again.").WithStatus(http.StatusBadRequest)).WithLoginErrorKind(mautrix.LoginErrorKindInternal)
 }
