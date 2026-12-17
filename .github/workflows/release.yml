@@ -23,7 +23,7 @@ jobs:
             runner: ubuntu-24.04-arm
             install: sudo apt-get update && sudo apt-get install -y libolm-dev libolm3
           - target: darwin-arm64
-            runner: macos-latest
+            runner: blacksmith-6vcpu-macos-latest
             install: brew install libolm
             # Homebrew on Apple Silicon installs to /opt/homebrew; cgo needs
             # explicit paths since the compiler doesn't search there by default.
