@@ -7,23 +7,34 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
-const maxErrorDetailRunes = 180
+const (
+	maxErrorDetailRunes    = 180
+	errCodeInvalidAPIToken = 1013
+	errCodeCSRFMismatch    = 1023
+)
 
 var (
-	errorBearerPattern       = regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+`)
-	errorHeaderSecretPattern = regexp.MustCompile(`(?i)\b(authorization|cookie|set-cookie|x-csrf(?:-token)?)\s*[:=]\s*[^,\r\n]+`)
-	errorTokenPattern        = regexp.MustCompile(`(?i)\b(api[_-]?token|csrf[_-]?token|oauth[_-]?token|access[_-]?token|refresh[_-]?token|token)\s*[:=]\s*[^,\s;)}\]]+`)
-	errorTumblrIDPattern     = regexp.MustCompile(`(?i)\b(conversation[_-]?id|message[_-]?id|participants?|blog[_-]?(?:name|uuid)|blog|username|tumblelog|uuid)\s*[:=]\s*[^,\s;)}\]]+`)
-	errorMsgPattern          = regexp.MustCompile(`(?i)\b(msg\s*[:=]\s*)[^,\r\n"')}\]]+`)
-	errorJSONFieldPattern    = regexp.MustCompile(`(?i)("(?:conversation_id|conversationId|message_id|messageId|participants?|blog_name|blogName|blog_uuid|blogUUID|blog|username|tumblelog|uuid|name|text|message|body|msg)"\s*:\s*")([^"\\]*(?:\\.[^"\\]*)*)(")`)
-	errorJSONArrayPattern    = regexp.MustCompile(`(?i)("(?:participants|participant|blog|username|tumblelog|msg)"\s*:\s*)\[[^\]]*\]`)
-	errorEmailPattern        = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
-	errorURLPattern          = regexp.MustCompile(`https?://[^\s"'<>]+`)
-	errorUUIDPattern         = regexp.MustCompile(`\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b`)
-	errorLongIDPattern       = regexp.MustCompile(`\b[0-9]{12,}\b`)
-	errorLongSecretPattern   = regexp.MustCompile(`\b[A-Za-z0-9._~+/=-]{32,}\b`)
+	errorBearerPattern               = regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+`)
+	errorHeaderSecretPattern         = regexp.MustCompile(`(?i)\b(authorization|cookie|set-cookie|x-csrf(?:-token)?)\s*[:=]\s*[^,\r\n]+`)
+	errorTokenPattern                = regexp.MustCompile(`(?i)\b(api[_-]?token|csrf[_-]?token|csrf|oauth[_-]?token|access[_-]?token|refresh[_-]?token|session[_-]?id|token|password|secret|sid|pfu|tmgioct)\s*[:=]\s*[^,\s;)}\]>]+`)
+	errorTumblrIDPattern             = regexp.MustCompile(`(?i)\b(conversation[_-]?id|message[_-]?id|participants?|blog[_-]?(?:name|uuid)|blog|username|tumblelog|uuid)\s*[:=]\s*[^,\s;)}\]]+`)
+	errorMsgPattern                  = regexp.MustCompile(`(?i)\b(msg\s*[:=]\s*)[^,\r\n"')}\]]+`)
+	errorJSONFieldPattern            = regexp.MustCompile(`(?i)("(?:conversation_id|conversationId|message_id|messageId|participants?|blog_name|blogName|blog_uuid|blogUUID|blog|username|tumblelog|uuid|name|text|message|body|msg|api_token|apiToken|csrf_token|csrfToken|csrf-token|csrf|x-csrf|x-csrf-token|oauth_token|oauthToken|access_token|accessToken|refresh_token|refreshToken|token|password|secret|sid|pfu|tmgioct|cookie|authorization|session_id|sessionId)"\s*:\s*")([^"\\]*(?:\\.[^"\\]*)*)("|$)`)
+	errorSingleQuoteSecretPattern    = regexp.MustCompile(`(?i)('(?:api_token|apiToken|csrf_token|csrfToken|csrf-token|csrf|x-csrf|x-csrf-token|oauth_token|oauthToken|access_token|accessToken|refresh_token|refreshToken|token|password|secret|sid|pfu|tmgioct|cookie|authorization|session_id|sessionId)'\s*:\s*')([^'\\]*(?:\\.[^'\\]*)*)('|$)`)
+	errorEscapedJSONSecretPattern    = regexp.MustCompile(`(?i)(\\"(?:api_token|apiToken|csrf_token|csrfToken|csrf-token|csrf|x-csrf|x-csrf-token|oauth_token|oauthToken|access_token|accessToken|refresh_token|refreshToken|token|password|secret|sid|pfu|tmgioct|cookie|authorization|session_id|sessionId)\\"\s*:\s*\\")((?:\\\\.|\\[^"\\]|[^"\\])*)(\\"|$)`)
+	errorHTMLEntityJSONSecretPattern = regexp.MustCompile(`(?i)((?:&quot;|&#34;|&#x22;|&apos;|&#39;|&#x27;)(?:api_token|apiToken|csrf_token|csrfToken|csrf-token|csrf|x-csrf|x-csrf-token|oauth_token|oauthToken|access_token|accessToken|refresh_token|refreshToken|token|password|secret|sid|pfu|tmgioct|cookie|authorization|session_id|sessionId)(?:&quot;|&#34;|&#x22;|&apos;|&#39;|&#x27;)\s*:\s*(?:&quot;|&#34;|&#x22;|&apos;|&#39;|&#x27;))([^"]*?)(&quot;|&#34;|&#x22;|&apos;|&#39;|&#x27;|"|$)`)
+	errorHTMLTagPattern              = regexp.MustCompile(`(?i)<(?:meta|input)\b(?:[^>"']|"[^"]*(?:"|$)|'[^']*(?:'|$))*(?:>|$)`)
+	errorHTMLSecretHintPattern       = regexp.MustCompile(`(?i)(?:csrf|token|secret|password|cookie|auth|(?:^|[^a-z0-9])(?:sid|pfu|tmgioct)(?:$|[^a-z0-9]))`)
+	errorHTMLAttrValuePattern        = regexp.MustCompile(`(?i)(^|[\s"'])(content|value)(\s*=\s*)(?:"([^"]*)("|$)|'([^']*)('|$)|([^\s>]+))`)
+	errorJSONArrayPattern            = regexp.MustCompile(`(?i)("(?:participants|participant|blog|username|tumblelog|msg)"\s*:\s*)\[[^\]]*\]`)
+	errorEmailPattern                = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
+	errorURLPattern                  = regexp.MustCompile(`https?://[^\s"'<>]+`)
+	errorUUIDPattern                 = regexp.MustCompile(`\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b`)
+	errorLongIDPattern               = regexp.MustCompile(`\b[0-9]{12,}\b`)
+	errorLongSecretPattern           = regexp.MustCompile(`\b[A-Za-z0-9._~+/=-]{32,}\b`)
 )
 
 type Error struct {
@@ -33,6 +44,8 @@ type Error struct {
 	Body            string
 	ErrorCode       string
 	CaptchaRequired bool
+	requestCSRF     string
+	responseCSRF    string
 	csrfRotated     bool
 }
 
@@ -174,14 +187,44 @@ func NeedsEmailVerification(err error) bool {
 	return false
 }
 
+func hasAPIErrorCode(err error, code int) bool {
+	var apiErr *Error
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	for _, item := range apiErr.Errors {
+		if item.Code == code {
+			return true
+		}
+	}
+	return false
+}
+
 func IsNotFound(err error) bool {
 	var apiErr *Error
 	return errors.As(err, &apiErr) && apiErr.IsNotFound()
 }
 
+func ErrorBody(err error) string {
+	var sendErr *MessageSendError
+	if errors.As(err, &sendErr) && sendErr.authRefreshError != nil {
+		return ErrorBody(sendErr.authRefreshError)
+	}
+	var bootstrapErr *BootstrapError
+	if errors.As(err, &bootstrapErr) && bootstrapErr.Body != "" {
+		return bootstrapErr.Body
+	}
+	var apiErr *Error
+	if errors.As(err, &apiErr) && len(apiErr.Errors) == 0 && apiErr.Body != "" {
+		return apiErr.Body
+	}
+	return ""
+}
+
 type BootstrapError struct {
 	StatusCode int
 	Message    string
+	Body       string
 	Auth       bool
 	Incomplete bool
 	cause      error
@@ -223,17 +266,27 @@ func (e *requestError) Unwrap() error {
 }
 
 func safeErrorDetail(input string) string {
-	detail := strings.Join(strings.Fields(input), " ")
+	cleaned := strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, strings.ToValidUTF8(input, ""))
+	detail := strings.Join(strings.Fields(cleaned), " ")
 	if detail == "" {
 		return ""
 	}
+	detail = redactHTMLSecretTags(detail)
+	detail = errorJSONFieldPattern.ReplaceAllString(detail, "$1<redacted>$3")
+	detail = errorSingleQuoteSecretPattern.ReplaceAllString(detail, "$1<redacted>$3")
+	detail = errorEscapedJSONSecretPattern.ReplaceAllString(detail, "$1<redacted>$3")
+	detail = errorHTMLEntityJSONSecretPattern.ReplaceAllString(detail, "$1<redacted>$3")
+	detail = errorJSONArrayPattern.ReplaceAllString(detail, `$1["<redacted>"]`)
 	detail = errorBearerPattern.ReplaceAllString(detail, "Bearer <redacted>")
 	detail = errorHeaderSecretPattern.ReplaceAllString(detail, "$1: <redacted>")
 	detail = errorTokenPattern.ReplaceAllString(detail, "$1=<redacted>")
 	detail = errorTumblrIDPattern.ReplaceAllString(detail, "$1=<redacted>")
 	detail = errorMsgPattern.ReplaceAllString(detail, "$1<redacted>")
-	detail = errorJSONFieldPattern.ReplaceAllString(detail, "$1<redacted>$3")
-	detail = errorJSONArrayPattern.ReplaceAllString(detail, `$1["<redacted>"]`)
 	detail = errorEmailPattern.ReplaceAllString(detail, "<email>")
 	detail = errorURLPattern.ReplaceAllString(detail, "<url>")
 	detail = errorUUIDPattern.ReplaceAllString(detail, "<id>")
@@ -242,7 +295,32 @@ func safeErrorDetail(input string) string {
 	return truncateRunes(detail, maxErrorDetailRunes)
 }
 
+func redactHTMLSecretTags(input string) string {
+	return errorHTMLTagPattern.ReplaceAllStringFunc(input, func(tag string) string {
+		if !errorHTMLSecretHintPattern.MatchString(tag) {
+			return tag
+		}
+		return errorHTMLAttrValuePattern.ReplaceAllStringFunc(tag, func(match string) string {
+			sub := errorHTMLAttrValuePattern.FindStringSubmatch(match)
+			if len(sub) < 9 {
+				return match
+			}
+			prefix := sub[1] + sub[2] + sub[3]
+			if sub[8] != "" {
+				return prefix + "<redacted>"
+			}
+			if sub[5] != "" || strings.HasPrefix(strings.TrimPrefix(match, prefix), `"`) {
+				return prefix + `"` + "<redacted>" + sub[5]
+			}
+			return prefix + `'` + "<redacted>" + sub[7]
+		})
+	})
+}
+
 func safeErrorBody(body []byte) string {
+	if len(body) > maxBootstrapErrorBodyBytes {
+		body = body[:maxBootstrapErrorBodyBytes]
+	}
 	return safeErrorDetail(string(body))
 }
 

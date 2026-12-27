@@ -171,7 +171,7 @@ func (tc *TumblrClient) inboundSyncLoop(generation *connectionGeneration, wake <
 				}
 				if ctx.Err() == nil {
 					if log := tc.log(); log != nil {
-						log.Warn().Err(err).Msg("Tumblr conversation head probe failed")
+						withTumblrErrorBody(log.Warn().Err(err), err).Msg("Tumblr conversation head probe failed")
 					}
 				}
 			} else {
@@ -201,7 +201,7 @@ func (tc *TumblrClient) inboundSyncLoop(generation *connectionGeneration, wake <
 			if err := tc.reconcileConversationHead(ctx); err != nil && ctx.Err() == nil {
 				tc.noteRateLimit(err)
 				if log := tc.log(); log != nil {
-					log.Warn().Err(err).Msg("Tumblr conversation reconciliation failed")
+					withTumblrErrorBody(log.Warn().Err(err), err).Msg("Tumblr conversation reconciliation failed")
 				}
 			}
 			reconcile.Reset(jitterDuration(tumblrReconciliationInterval, tumblrReconciliationInterval/5))
@@ -220,7 +220,7 @@ func (tc *TumblrClient) inboundSyncLoop(generation *connectionGeneration, wake <
 			if err := tc.reconcileConversationDeletions(ctx); err != nil && ctx.Err() == nil {
 				tc.noteRateLimit(err)
 				if log := tc.log(); log != nil {
-					log.Warn().Err(err).Msg("Tumblr conversation deletion reconciliation failed")
+					withTumblrErrorBody(log.Warn().Err(err), err).Msg("Tumblr conversation deletion reconciliation failed")
 				}
 			}
 			clear(observedHeads)
@@ -484,7 +484,7 @@ func (tc *TumblrClient) processSelectedConversationJobWithBlockCheck(
 			return errors.Join(err, markErr)
 		}
 		if log := tc.log(); log != nil {
-			log.Warn().Err(err).
+			withTumblrErrorBody(log.Warn().Err(err), err).
 				Str("conversation_id_hash", logIdentifierHash(job.ConversationID)).
 				Int("attempt", job.AttemptCount+1).
 				Dur("retry_after", time.Until(nextAttempt)).

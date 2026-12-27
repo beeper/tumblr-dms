@@ -203,7 +203,7 @@ func (tc *TumblrClient) pushSupervisor(generation *connectionGeneration) {
 		}
 		if prepErr != nil {
 			if log := tc.log(); log != nil {
-				log.Warn().Err(prepErr).Msg("Tumblr push renewal failed; using the last known-good receiver")
+				withTumblrErrorBody(log.Warn().Err(prepErr), prepErr).Msg("Tumblr push renewal failed; using the last known-good receiver")
 			}
 		}
 
@@ -599,7 +599,7 @@ func (tc *TumblrClient) markPushTransient(generation *connectionGeneration, code
 		return
 	}
 	if log := tc.log(); log != nil && err != nil {
-		log.Warn().Err(err).Str("state_error", string(code)).Msg("Tumblr push receiver is temporarily unavailable")
+		withTumblrErrorBody(log.Warn().Err(err).Str("state_error", string(code)), err).Msg("Tumblr push receiver is temporarily unavailable")
 	}
 	if !tc.pushRegistrationDown.CompareAndSwap(nil, &status.BridgeState{
 		StateEvent: status.StateTransientDisconnect,
@@ -694,7 +694,7 @@ func (tc *TumblrClient) startRetiringRegistrationCleanup(generation *connectionG
 		defer generation.retiringClean.Store(false)
 		if err := tc.cleanupRetiringPushRegistrations(generation.ctx); err != nil && generation.ctx.Err() == nil {
 			if log := tc.log(); log != nil {
-				log.Warn().Err(err).Msg("Failed to retire an old Tumblr push receiver registration")
+				withTumblrErrorBody(log.Warn().Err(err), err).Msg("Failed to retire an old Tumblr push receiver registration")
 			}
 		}
 	}()
@@ -889,7 +889,7 @@ func (tc *TumblrClient) unregisterTumblrWebPush(ctx context.Context) {
 	for _, registration := range registrations {
 		if err = tc.unregisterTumblrPushEndpoint(ctx, registration.Token, true); err != nil {
 			if log := tc.log(); log != nil {
-				log.Warn().Err(err).Msg("Failed to unregister Tumblr web push device")
+				withTumblrErrorBody(log.Warn().Err(err), err).Msg("Failed to unregister Tumblr web push device")
 			}
 			continue
 		}

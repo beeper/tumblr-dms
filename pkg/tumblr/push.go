@@ -45,24 +45,5 @@ func (c *Client) UnregisterWebPushDevice(ctx context.Context, registration WebPu
 }
 
 func (c *Client) UnregisterWebPushDeviceForLogout(ctx context.Context, registration WebPushDeviceRegistration) error {
-	var err error
-	if c.needsBootstrap(true) {
-		err = c.bootstrapIfNeeded(ctx, true)
-	}
-	if err == nil {
-		previousCSRF := c.CSRFToken()
-		err = c.doOnce(ctx, http.MethodPost, "/v2/device/unregister", nil, registration, nil)
-		if currentCSRF := c.CSRFToken(); loginHasErrorCode(err, 1023) && currentCSRF != "" && currentCSRF != previousCSRF {
-			err = c.doOnce(ctx, http.MethodPost, "/v2/device/unregister", nil, registration, nil)
-		}
-		if IsAuthError(err) {
-			if err = c.Bootstrap(ctx); err == nil {
-				err = c.doOnce(ctx, http.MethodPost, "/v2/device/unregister", nil, registration, nil)
-			}
-		}
-	}
-	if IsAuthError(err) {
-		return nil
-	}
-	return err
+	return c.doLogoutRequest(ctx, http.MethodPost, "/v2/device/unregister", registration)
 }

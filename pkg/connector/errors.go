@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 
+	"github.com/rs/zerolog"
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/status"
@@ -40,6 +41,16 @@ func tumblrHTTPStatus(err error) int {
 		return bootstrapErr.StatusCode
 	}
 	return 0
+}
+
+func withTumblrErrorBody(evt *zerolog.Event, err error) *zerolog.Event {
+	if evt == nil || !evt.Enabled() {
+		return evt
+	}
+	if body := tumblr.ErrorBody(err); body != "" {
+		return evt.Str("response_body", body)
+	}
+	return evt
 }
 
 // isTumblrTemporaryFailure reports failures that are expected to clear up on
