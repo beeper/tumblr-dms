@@ -926,7 +926,7 @@ func (tc *TumblrClient) deferOutboundRecovery(ctx context.Context, send *tumblrd
 		return errors.Join(cause, scheduleErr)
 	}
 	if log := tc.log(); log != nil {
-		log.Warn().Err(cause).
+		withTumblrErrorBody(log.Warn().Err(cause), cause).
 			Str("outbound_state", string(send.State)).
 			Int("attempt", send.AttemptCount).
 			Dur("retry_after", time.Until(send.NextAttemptAt)).

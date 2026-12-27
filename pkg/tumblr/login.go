@@ -38,6 +38,7 @@ func (c *Client) PrepareLogin(ctx context.Context) error {
 		return &BootstrapError{
 			StatusCode: resp.StatusCode,
 			Message:    fmt.Sprintf("failed to load Tumblr login page: HTTP %d", resp.StatusCode),
+			Body:       readBootstrapErrorBody(resp.Body),
 		}
 	}
 	body, err := readLimitedBody(resp.Body, maxBootstrapPageBytes, "Tumblr login page")
@@ -63,7 +64,7 @@ func (c *Client) PasswordLogin(ctx context.Context, req PasswordLoginRequest) er
 	req.GrantType = "password"
 	previousCSRF := c.CSRFToken()
 	err := c.doOnce(ctx, http.MethodPost, "/v2/oauth2/token", nil, req, nil)
-	if !loginHasErrorCode(err, 1023) {
+	if !hasAPIErrorCode(err, errCodeCSRFMismatch) {
 		return err
 	}
 	currentCSRF := c.CSRFToken()
@@ -71,19 +72,6 @@ func (c *Client) PasswordLogin(ctx context.Context, req PasswordLoginRequest) er
 		return err
 	}
 	return c.doOnce(ctx, http.MethodPost, "/v2/oauth2/token", nil, req, nil)
-}
-
-func loginHasErrorCode(err error, code int) bool {
-	var apiErr *Error
-	if !errors.As(err, &apiErr) {
-		return false
-	}
-	for _, item := range apiErr.Errors {
-		if item.Code == code {
-			return true
-		}
-	}
-	return false
 }
 
 func LoginNeedsTwoFactor(err error) bool {

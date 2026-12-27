@@ -24,20 +24,21 @@ import (
 )
 
 const (
-	DefaultWebBaseURL       = "https://www.tumblr.com"
-	DefaultAPIBaseURL       = "https://www.tumblr.com/api"
-	MaxMessageTextRunes     = 4096
-	MaxRequestLimit         = 100
-	MaxMessagesPageSize     = 20
-	defaultUserAgent        = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125 Safari/537.36"
-	DefaultMaxUploadBytes   = 20 * 1024 * 1024
-	MaxGIFUploadBytes       = 10 * 1024 * 1024
-	MaxUploadPixels         = 43_546_801
-	messageUploadTimeout    = 5 * time.Minute
-	DefaultMaxDownloadBytes = 50 * 1024 * 1024
-	maxBootstrapPageBytes   = 4 * 1024 * 1024
-	maxAPIResponseBytes     = 8 * 1024 * 1024
-	maxIdentifierRunes      = 512
+	DefaultWebBaseURL          = "https://www.tumblr.com"
+	DefaultAPIBaseURL          = "https://www.tumblr.com/api"
+	MaxMessageTextRunes        = 4096
+	MaxRequestLimit            = 100
+	MaxMessagesPageSize        = 20
+	defaultUserAgent           = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125 Safari/537.36"
+	DefaultMaxUploadBytes      = 20 * 1024 * 1024
+	MaxGIFUploadBytes          = 10 * 1024 * 1024
+	MaxUploadPixels            = 43_546_801
+	messageUploadTimeout       = 5 * time.Minute
+	DefaultMaxDownloadBytes    = 50 * 1024 * 1024
+	maxBootstrapPageBytes      = 4 * 1024 * 1024
+	maxBootstrapErrorBodyBytes = 4096
+	maxAPIResponseBytes        = 8 * 1024 * 1024
+	maxIdentifierRunes         = 512
 
 	blogFields             = "?avatar,name,?title,url,?blog_view_url,?can_message,?description,?is_adult,?uuid,?is_private_channel,?posts,?is_group_channel,?primary,?admin,?drafts,?followers,?queue,?has_flagged_posts,?messages,?ask,?can_submit,?mention_key,?timezone_offset,?analytics_url,?is_premium_partner,?is_blogless_advertiser,?is_tumblrpay_onboarded,?theme,?tumblrmart_orders"
 	conversationBlogFields = "?avatar,name,?seconds_since_last_activity,url,?blog_view_url,?uuid,?theme,?description_npf,?is_adult,?primary"
@@ -70,8 +71,9 @@ type Options struct {
 
 type Client struct {
 	mu               sync.RWMutex
-	authRefreshMu    sync.Mutex
+	authRefreshLock  chan struct{}
 	authGeneration   uint64
+	sessionCheckGen  uint64
 	webBaseURL       string
 	apiBaseURL       string
 	userAgent        string
@@ -104,14 +106,15 @@ func NewClient(opts Options) *Client {
 	}
 	httpClientClone.Jar = cookies
 	return &Client{
-		webBaseURL: webBaseURL,
-		apiBaseURL: apiBaseURL,
-		userAgent:  userAgent,
-		apiToken:   normalizeBearerToken(opts.APIToken),
-		csrfToken:  normalizeOptionalHeaderCredential(opts.CSRFToken),
-		apiVersion: normalizeOptionalHeaderCredential(opts.APIVersion),
-		httpClient: &httpClientClone,
-		cookies:    cookies,
+		authRefreshLock: make(chan struct{}, 1),
+		webBaseURL:      webBaseURL,
+		apiBaseURL:      apiBaseURL,
+		userAgent:       userAgent,
+		apiToken:        normalizeBearerToken(opts.APIToken),
+		csrfToken:       normalizeOptionalHeaderCredential(opts.CSRFToken),
+		apiVersion:      normalizeOptionalHeaderCredential(opts.APIVersion),
+		httpClient:      &httpClientClone,
+		cookies:         cookies,
 	}
 }
 
@@ -464,9 +467,27 @@ func (c *Client) hasCSRFToken() bool {
 	return c.csrfToken != ""
 }
 
+func (c *Client) lockAuthRefresh(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case c.authRefreshLock <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (c *Client) unlockAuthRefresh() {
+	<-c.authRefreshLock
+}
+
 func (c *Client) Bootstrap(ctx context.Context) error {
-	c.authRefreshMu.Lock()
-	defer c.authRefreshMu.Unlock()
+	if err := c.lockAuthRefresh(ctx); err != nil {
+		return err
+	}
+	defer c.unlockAuthRefresh()
 	return c.bootstrap(ctx)
 }
 
@@ -481,21 +502,25 @@ func (c *Client) BootstrapIfNeeded(ctx context.Context) error {
 }
 
 func (c *Client) bootstrapIfNeeded(ctx context.Context, mutating bool) error {
-	c.authRefreshMu.Lock()
-	defer c.authRefreshMu.Unlock()
-	if !c.needsBootstrap(mutating) {
+	if err := c.lockAuthRefresh(ctx); err != nil {
+		return err
+	}
+	defer c.unlockAuthRefresh()
+	c.mu.RLock()
+	hasAPIToken := c.apiToken != ""
+	hasCSRFToken := c.csrfToken != ""
+	c.mu.RUnlock()
+	if hasAPIToken && (!mutating || hasCSRFToken) {
 		return nil
+	}
+	if mutating && hasAPIToken {
+		return c.confirmSessionLocked(ctx, true)
 	}
 	return c.bootstrap(ctx)
 }
 
-func (c *Client) refreshAuthAfterFailure(ctx context.Context, failedGeneration uint64) error {
-	c.authRefreshMu.Lock()
-	defer c.authRefreshMu.Unlock()
-	if c.currentAuthGeneration() != failedGeneration {
-		return nil
-	}
-	for attempt := 0; ; attempt++ {
+func (c *Client) refreshAuthLocked(ctx context.Context, startAttempt int) error {
+	for attempt := startAttempt; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -506,31 +531,115 @@ func (c *Client) refreshAuthAfterFailure(ctx context.Context, failedGeneration u
 		if single, _ := ctx.Value(singleAuthRefreshContextKey{}).(bool); err == nil || !IsAuthError(err) || single || attempt >= len(authRefreshRetryDelays) {
 			return err
 		}
-		timer := time.NewTimer(authRefreshRetryDelays[attempt])
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		case <-timer.C:
+		if err := sleepContext(ctx, authRefreshRetryDelays[attempt]); err != nil {
+			return err
 		}
 	}
 }
 
-func (c *Client) recoverAuthFailure(ctx context.Context, authErr error, mutating bool, failedGeneration uint64) error {
+func (c *Client) confirmSessionLocked(ctx context.Context, requireCSRFRotation bool, rejectedCSRF ...string) error {
+	for attempt := 0; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var response json.RawMessage
+		err := c.doOnce(ctx, http.MethodGet, "/v2/user/counts", nil, nil, &response)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if err == nil {
+			c.mu.Lock()
+			c.sessionCheckGen++
+			currentCSRF := c.csrfToken
+			c.mu.Unlock()
+			if requireCSRFRotation && !hasFreshCSRF(currentCSRF, rejectedCSRF...) {
+				return c.refreshAuthLocked(ctx, attempt)
+			}
+			return nil
+		}
+		if isTransientSessionCheckError(err) {
+			return err
+		}
+		if !IsAuthError(err) || hasAPIErrorCode(err, errCodeInvalidAPIToken) {
+			return c.refreshAuthLocked(ctx, attempt)
+		}
+		if single, _ := ctx.Value(singleAuthRefreshContextKey{}).(bool); single || attempt >= len(authRefreshRetryDelays) {
+			return err
+		}
+		if err := sleepContext(ctx, authRefreshRetryDelays[attempt]); err != nil {
+			return err
+		}
+	}
+}
+
+func isTransientSessionCheckError(err error) bool {
+	var reqErr *requestError
+	if errors.As(err, &reqErr) {
+		return true
+	}
 	var apiErr *Error
-	if mutating && loginHasErrorCode(authErr, 1023) && errors.As(authErr, &apiErr) && apiErr.csrfRotated {
+	return errors.As(err, &apiErr) &&
+		(apiErr.StatusCode == http.StatusTooManyRequests || apiErr.StatusCode >= http.StatusInternalServerError)
+}
+
+func hasFreshCSRF(current string, rejected ...string) bool {
+	if current == "" {
+		return false
+	}
+	for _, token := range rejected {
+		if token != "" && current == token {
+			return false
+		}
+	}
+	return true
+}
+
+func sleepContext(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	select {
+	case <-ctx.Done():
+		timer.Stop()
+		return ctx.Err()
+	case <-timer.C:
 		return nil
 	}
-	if c.doOnce(ctx, http.MethodGet, "/v2/user/counts", nil, nil, nil) == nil {
+}
+
+func (c *Client) recoverAuthFailure(ctx context.Context, authErr error, mutating bool, failedGeneration uint64) error {
+	failedCheckGen := c.currentSessionCheckGeneration()
+	if err := c.lockAuthRefresh(ctx); err != nil {
+		return err
+	}
+	defer c.unlockAuthRefresh()
+	if c.currentAuthGeneration() != failedGeneration {
 		return nil
 	}
-	return c.refreshAuthAfterFailure(ctx, failedGeneration)
+	if hasAPIErrorCode(authErr, errCodeInvalidAPIToken) {
+		return c.refreshAuthLocked(ctx, 0)
+	}
+	var apiErr *Error
+	if mutating && hasAPIErrorCode(authErr, errCodeCSRFMismatch) && errors.As(authErr, &apiErr) {
+		if hasFreshCSRF(c.CSRFToken(), apiErr.requestCSRF, apiErr.responseCSRF) {
+			return nil
+		}
+		return c.confirmSessionLocked(ctx, true, apiErr.requestCSRF, apiErr.responseCSRF)
+	}
+	if c.currentSessionCheckGeneration() != failedCheckGen {
+		return nil
+	}
+	return c.confirmSessionLocked(ctx, false)
 }
 
 func (c *Client) currentAuthGeneration() uint64 {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.authGeneration
+}
+
+func (c *Client) currentSessionCheckGeneration() uint64 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.sessionCheckGen
 }
 
 func (c *Client) bootstrap(ctx context.Context) error {
@@ -547,15 +656,16 @@ func (c *Client) bootstrap(ctx context.Context) error {
 		return &BootstrapError{Message: "Tumblr messaging page request failed", cause: err}
 	}
 	defer resp.Body.Close()
+	if resp.Request != nil && resp.Request.URL != nil && isLoginPath(resp.Request.URL.Path) {
+		return &BootstrapError{StatusCode: http.StatusUnauthorized, Message: "Tumblr session is not logged in", Auth: true}
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return &BootstrapError{
 			StatusCode: resp.StatusCode,
 			Message:    fmt.Sprintf("failed to load Tumblr messaging page: HTTP %d", resp.StatusCode),
+			Body:       readBootstrapErrorBody(resp.Body),
 			Auth:       resp.StatusCode == http.StatusUnauthorized,
 		}
-	}
-	if isLoginPath(resp.Request.URL.Path) {
-		return &BootstrapError{StatusCode: http.StatusUnauthorized, Message: "Tumblr session is not logged in", Auth: true}
 	}
 	body, err := readLimitedBody(resp.Body, maxBootstrapPageBytes, "Tumblr messaging page")
 	if err != nil {
@@ -730,24 +840,18 @@ func (c *Client) CurrentUser(ctx context.Context) (*UserInfoResponse, error) {
 	return &response, nil
 }
 
+func readBootstrapErrorBody(body io.Reader) string {
+	data, _ := io.ReadAll(io.LimitReader(body, maxBootstrapErrorBodyBytes))
+	return safeErrorBody(data)
+}
+
 func (c *Client) Logout(ctx context.Context) error {
-	var err error
-	if c.needsBootstrap(true) {
-		err = c.bootstrapIfNeeded(ctx, true)
-	}
-	if err == nil {
-		previousCSRF := c.CSRFToken()
-		err = c.doOnce(ctx, http.MethodDelete, "/v2/user/session", nil, nil, nil)
-		if currentCSRF := c.CSRFToken(); loginHasErrorCode(err, 1023) && currentCSRF != "" && currentCSRF != previousCSRF {
-			err = c.doOnce(ctx, http.MethodDelete, "/v2/user/session", nil, nil, nil)
-		}
-		if IsAuthError(err) {
-			if err = c.Bootstrap(ctx); err == nil {
-				err = c.doOnce(ctx, http.MethodDelete, "/v2/user/session", nil, nil, nil)
-			}
-		}
-	}
-	if IsAuthError(err) {
+	return c.doLogoutRequest(ctx, http.MethodDelete, "/v2/user/session", nil)
+}
+
+func (c *Client) doLogoutRequest(ctx context.Context, method, path string, body any) error {
+	err := c.do(WithSingleAuthRefresh(ctx), method, path, nil, body, nil)
+	if IsAuthError(err) && !hasAPIErrorCode(err, errCodeCSRFMismatch) && !hasAPIErrorCode(err, errCodeInvalidAPIToken) {
 		return nil
 	}
 	return err
@@ -1383,33 +1487,37 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 			return err
 		}
 	}
-	if mutating && !c.hasCSRFToken() {
-		return fmt.Errorf("tumblr API CSRF token is missing")
-	}
 
-	var err error
+	csrfRotatedRetried := false
 	authRetried := false
 	for {
+		if mutating && !c.hasCSRFToken() {
+			return fmt.Errorf("tumblr API CSRF token is missing")
+		}
 		requestGeneration := c.currentAuthGeneration()
-		err = c.doOnce(ctx, method, path, query, body, out)
-		if IsSessionInvalid(err) && !authRetried {
-			authRetried = true
-			authErr := err
-			if refreshErr := c.recoverAuthFailure(ctx, err, mutating, requestGeneration); refreshErr != nil {
-				return fmt.Errorf("tumblr API %s returned %v; authentication refresh failed: %w", method, authErr, refreshErr)
-			}
-			if mutating && !c.hasCSRFToken() {
-				return fmt.Errorf("tumblr API CSRF token is missing")
-			}
+		err := c.doOnce(ctx, method, path, query, body, out)
+		if !IsSessionInvalid(err) {
+			return err
+		}
+		var apiErr *Error
+		if mutating && !csrfRotatedRetried && hasAPIErrorCode(err, errCodeCSRFMismatch) && errors.As(err, &apiErr) && apiErr.csrfRotated {
+			csrfRotatedRetried = true
 			continue
 		}
-		return err
+		if authRetried {
+			return err
+		}
+		authRetried = true
+		authErr := err
+		if refreshErr := c.recoverAuthFailure(ctx, err, mutating, requestGeneration); refreshErr != nil {
+			return fmt.Errorf("tumblr API %s returned %v; authentication refresh failed: %w", method, authErr, refreshErr)
+		}
 	}
 }
 
-// doMessageSend disables redirects and transient retries. It only retries once
-// when Tumblr definitively rejected the first request for expired credentials
-// and the session was confirmed or refreshed.
+// doMessageSend disables redirects and transient retries. It only retries
+// when Tumblr definitively rejected the previous request for expired
+// credentials and the session was confirmed or refreshed.
 func (c *Client) doMessageSend(ctx context.Context, query url.Values, body any, out any) error {
 	if c.needsBootstrap(true) {
 		if err := c.bootstrapIfNeeded(ctx, true); err != nil {
@@ -1419,46 +1527,45 @@ func (c *Client) doMessageSend(ctx context.Context, query url.Values, body any, 
 	if !c.hasCSRFToken() {
 		return &MessageSendError{Err: fmt.Errorf("tumblr API CSRF token is missing"), Definite: true}
 	}
-	requestGeneration := c.currentAuthGeneration()
-	err := c.doOnceWithRedirectPolicy(
-		ctx,
-		http.MethodPost,
-		"/v2/conversations/messages",
-		query,
-		body,
-		out,
-		false,
-	)
-	if err == nil {
-		return nil
+	csrfRotatedRetried := false
+	authRetried := false
+	for {
+		requestGeneration := c.currentAuthGeneration()
+		err := c.doOnceWithRedirectPolicy(
+			ctx,
+			http.MethodPost,
+			"/v2/conversations/messages",
+			query,
+			body,
+			out,
+			false,
+		)
+		if err == nil {
+			return nil
+		}
+		definite := isDefiniteMessageRejection(err)
+		sendErr := &MessageSendError{Err: err, Definite: definite}
+		if !definite || !IsSessionInvalid(err) {
+			return sendErr
+		}
+		var apiErr *Error
+		if !csrfRotatedRetried && hasAPIErrorCode(err, errCodeCSRFMismatch) && errors.As(err, &apiErr) && apiErr.csrfRotated && c.hasCSRFToken() {
+			csrfRotatedRetried = true
+			continue
+		}
+		if authRetried {
+			return sendErr
+		}
+		authRetried = true
+		if refreshErr := c.recoverAuthFailure(ctx, err, true, requestGeneration); refreshErr != nil {
+			sendErr.authRefreshError = fmt.Errorf("refresh Tumblr authentication after rejected message: %w", refreshErr)
+			return sendErr
+		}
+		if !c.hasCSRFToken() {
+			sendErr.authRefreshError = errors.New("refresh Tumblr authentication after rejected message: CSRF token is missing")
+			return sendErr
+		}
 	}
-	definite := isDefiniteMessageRejection(err)
-	sendErr := &MessageSendError{Err: err, Definite: definite}
-	if !definite || !IsSessionInvalid(err) {
-		return sendErr
-	}
-	if refreshErr := c.recoverAuthFailure(ctx, err, true, requestGeneration); refreshErr != nil {
-		sendErr.authRefreshError = fmt.Errorf("refresh Tumblr authentication after rejected message: %w", refreshErr)
-		return sendErr
-	}
-	if !c.hasCSRFToken() {
-		sendErr.authRefreshError = errors.New("refresh Tumblr authentication after rejected message: CSRF token is missing")
-		return sendErr
-	}
-
-	retryErr := c.doOnceWithRedirectPolicy(
-		ctx,
-		http.MethodPost,
-		"/v2/conversations/messages",
-		query,
-		body,
-		out,
-		false,
-	)
-	if retryErr == nil {
-		return nil
-	}
-	return &MessageSendError{Err: retryErr, Definite: isDefiniteMessageRejection(retryErr)}
 }
 
 func isDefiniteMessageRejection(err error) bool {
@@ -1535,25 +1642,25 @@ func (c *Client) doOnceWithRedirectPolicy(ctx context.Context, method, path stri
 		return &requestError{message: "tumblr API request failed", cause: err}
 	}
 	defer resp.Body.Close()
+	requestCSRF := req.Header.Get("X-CSRF")
 	csrf := responseCSRFToken(resp.Header)
-	if csrf != "" {
-		c.mu.Lock()
-		c.csrfToken = csrf
-		c.mu.Unlock()
-	}
 
 	if resp.Request != nil && resp.Request.URL != nil && isLoginPath(resp.Request.URL.Path) {
 		return &Error{
-			StatusCode: http.StatusUnauthorized,
-			Status:     "Tumblr session is not logged in",
+			StatusCode:   http.StatusUnauthorized,
+			Status:       "Tumblr session is not logged in",
+			requestCSRF:  requestCSRF,
+			responseCSRF: csrf,
 		}
 	}
 	responseBody, err := readLimitedBody(resp.Body, maxAPIResponseBytes, "Tumblr API response")
 	if err != nil {
-		if resp.StatusCode >= http.StatusBadRequest && resp.StatusCode < http.StatusInternalServerError {
+		if resp.StatusCode >= http.StatusBadRequest {
 			return &Error{
-				StatusCode: resp.StatusCode,
-				Status:     safeErrorDetail(resp.Status),
+				StatusCode:   resp.StatusCode,
+				Status:       safeErrorDetail(resp.Status),
+				requestCSRF:  requestCSRF,
+				responseCSRF: csrf,
 			}
 		}
 		return err
@@ -1572,25 +1679,35 @@ func (c *Client) doOnceWithRedirectPolicy(ctx context.Context, method, path stri
 		}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return &Error{
+		apiErr := &Error{
 			StatusCode:      resp.StatusCode,
 			Status:          safeErrorDetail(resp.Status),
 			Errors:          safeAPIErrors(envelope.Errors),
 			Body:            safeErrorBody(responseBody),
 			ErrorCode:       strings.TrimSpace(envelope.ErrorCode),
 			CaptchaRequired: envelope.CaptchaRequired,
-			csrfRotated:     csrf != "" && csrf != req.Header.Get("X-CSRF"),
+			requestCSRF:     requestCSRF,
+			responseCSRF:    csrf,
 		}
+		c.applyErrorCSRF(apiErr, path, requestCSRF, csrf)
+		return apiErr
 	}
 	if envelope.Meta.Status != 0 && (envelope.Meta.Status < 200 || envelope.Meta.Status >= 300) {
-		return &Error{
+		apiErr := &Error{
 			StatusCode:      envelope.Meta.Status,
 			Status:          safeAPIMetaStatus(envelope.Meta.Status, envelope.Meta.Msg),
 			Errors:          safeAPIErrors(envelope.Errors),
 			Body:            safeErrorBody(responseBody),
 			ErrorCode:       strings.TrimSpace(envelope.ErrorCode),
 			CaptchaRequired: envelope.CaptchaRequired,
+			requestCSRF:     requestCSRF,
+			responseCSRF:    csrf,
 		}
+		c.applyErrorCSRF(apiErr, path, requestCSRF, csrf)
+		return apiErr
+	}
+	if csrf != "" {
+		c.setCSRFToken(csrf)
 	}
 	if out == nil {
 		return nil
@@ -1602,6 +1719,26 @@ func (c *Client) doOnceWithRedirectPolicy(ctx context.Context, method, path stri
 		return fmt.Errorf("failed to parse Tumblr response: %w", err)
 	}
 	return nil
+}
+
+func (c *Client) applyErrorCSRF(apiErr *Error, apiPath, requestCSRF, csrf string) {
+	if csrf == "" || csrf == requestCSRF {
+		return
+	}
+	if !apiErr.IsSessionInvalid() {
+		c.setCSRFToken(csrf)
+		return
+	}
+	if apiPath == "/v2/oauth2/token" || (hasAPIErrorCode(apiErr, errCodeCSRFMismatch) && !hasAPIErrorCode(apiErr, errCodeInvalidAPIToken)) {
+		c.setCSRFToken(csrf)
+		apiErr.csrfRotated = true
+	}
+}
+
+func (c *Client) setCSRFToken(csrf string) {
+	c.mu.Lock()
+	c.csrfToken = csrf
+	c.mu.Unlock()
 }
 
 func responseCSRFToken(headers http.Header) string {
@@ -1650,7 +1787,7 @@ func isAllowedAPIRedirectURL(redirectURL *url.URL, apiBaseURL string) bool {
 func readLimitedBody(reader io.Reader, maxBytes int64, description string) ([]byte, error) {
 	body, err := io.ReadAll(io.LimitReader(reader, maxBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("failed to read %s", description)
+		return nil, &requestError{message: fmt.Sprintf("failed to read %s", description), cause: err}
 	}
 	if int64(len(body)) > maxBytes {
 		return nil, fmt.Errorf("%s is too large", description)

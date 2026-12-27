@@ -945,7 +945,7 @@ func (tl *TumblrLogin) logValidationError(err error) {
 	if tl == nil || tl.User == nil || err == nil {
 		return
 	}
-	tl.User.Log.Debug().Err(err).Msg("Tumblr login validation failed")
+	withTumblrErrorBody(tl.User.Log.Debug().Err(err), err).Msg("Tumblr login validation failed")
 }
 
 func (tl *TumblrLogin) logPasswordLoginRejection(err error, blackboxSessionID string) {

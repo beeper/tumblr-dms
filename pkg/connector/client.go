@@ -177,7 +177,7 @@ func (tc *TumblrClient) setLoggedIn(loggedIn bool) {
 func (tc *TumblrClient) handleRemoteError(err error) error {
 	if tumblr.IsAuthError(err) {
 		if log := tc.log(); log != nil {
-			log.Debug().Err(err).Msg("Tumblr session is no longer valid")
+			withTumblrErrorBody(log.Debug().Err(err), err).Msg("Tumblr session is no longer valid")
 		}
 		tc.failConnect(tumblrBadCredentialsState(err))
 	}
@@ -233,7 +233,7 @@ func (tc *TumblrClient) setRemoteUnavailable(generation *connectionGeneration, e
 	}
 	if log := tc.log(); log != nil {
 		if unavailable {
-			log.Warn().Err(err).Msg("Tumblr sync keeps failing")
+			withTumblrErrorBody(log.Warn().Err(err), err).Msg("Tumblr sync keeps failing")
 		} else {
 			log.Info().Msg("Tumblr sync is working again")
 		}
@@ -453,14 +453,15 @@ func (tc *TumblrClient) runConnectionGeneration(generation *connectionGeneration
 		state, retry := connectFailureState(err, unexpectedCode)
 		if !retry {
 			if log := tc.log(); log != nil {
-				log.Warn().Err(err).Str("state_error", string(state.Error)).Msg("Failed to validate saved Tumblr session")
+				withTumblrErrorBody(log.Warn().Err(err).Str("state_error", string(state.Error)), err).
+					Msg("Failed to validate saved Tumblr session")
 			}
 			tc.failGeneration(generation, state)
 			return
 		}
 		delay := tumblrConnectRetryDelay(attempt)
 		if log := tc.log(); log != nil {
-			log.Warn().Err(err).Str("state_error", string(state.Error)).Dur("retry_in", delay).
+			withTumblrErrorBody(log.Warn().Err(err).Str("state_error", string(state.Error)).Dur("retry_in", delay), err).
 				Msg("Tumblr is temporarily unavailable, retrying connection")
 		}
 		tc.sendGenerationState(generation, state)
@@ -592,7 +593,7 @@ func (tc *TumblrClient) failIfSelectedBlogUnavailable(ctx context.Context, gener
 	if !errors.Is(err, errSelectedBlogUnavailable) {
 		if err != nil && ctx.Err() == nil {
 			if log := tc.log(); log != nil {
-				log.Warn().Err(err).Msg("Failed to check whether the selected Tumblr blog still exists")
+				withTumblrErrorBody(log.Warn().Err(err), err).Msg("Failed to check whether the selected Tumblr blog still exists")
 			}
 		}
 		return false
@@ -706,7 +707,7 @@ func (tc *TumblrClient) LogoutRemote(ctx context.Context) {
 	}
 	if err = client.Logout(ctx); err != nil {
 		if log := tc.log(); log != nil {
-			log.Warn().Err(err).Msg("Failed to end Tumblr session")
+			withTumblrErrorBody(log.Warn().Err(err), err).Msg("Failed to end Tumblr session")
 		}
 	}
 }
@@ -1099,7 +1100,7 @@ func (tc *TumblrClient) sendMatrixMessageToTumblr(ctx context.Context, msg *brid
 		)
 		if markErr != nil {
 			if log := tc.log(); log != nil {
-				log.Warn().Err(errors.Join(rejectedErr, markErr)).Msg("Failed to save definite Tumblr message rejection")
+				withTumblrErrorBody(log.Warn().Err(errors.Join(rejectedErr, markErr)), rejectedErr).Msg("Failed to save definite Tumblr message rejection")
 			}
 			return tc.pendingAfterPreparedOwnershipLoss(ctx, persisted)
 		}
@@ -1111,7 +1112,7 @@ func (tc *TumblrClient) sendMatrixMessageToTumblr(ctx context.Context, msg *brid
 		persisted.NextAttemptAt = nextAttemptAt
 		if finishErr := tc.finishOutboundNotSubmitted(ctx, persisted, rejectedErr); finishErr != nil {
 			if log := tc.log(); log != nil {
-				log.Warn().Err(errors.Join(rejectedErr, finishErr)).Msg("Tumblr message rejection will finish asynchronously")
+				withTumblrErrorBody(log.Warn().Err(errors.Join(rejectedErr, finishErr)), rejectedErr).Msg("Tumblr message rejection will finish asynchronously")
 			}
 		}
 		return &bridgev2.MatrixMessageResponse{Pending: true}, nil
