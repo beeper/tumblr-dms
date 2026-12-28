@@ -7,7 +7,9 @@ import (
 
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
+	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/bridgev2/simplevent"
+	"maunium.net/go/mautrix/id"
 
 	"github.com/beeper/tumblr-dms/pkg/tumblr"
 )
@@ -64,7 +66,9 @@ func (tc *TumblrClient) HandleMatrixBlockUser(ctx context.Context, msg *bridgev2
 	if err = tc.handleRemoteError(client.SetBlogBlocked(lockCtx, owner, peer, msg.Content.Block)); err != nil {
 		return err
 	}
-	if !msg.Content.Block {
+	if msg.Content.Block {
+		tc.pausePortalBackfillTask(lockCtx, msg.Portal.PortalKey)
+	} else {
 		if err = tc.connector.DB.Jobs.PutLiveConversation(lockCtx, tc.userLogin.ID, string(msg.Portal.ID)); err != nil {
 			return err
 		}
@@ -88,29 +92,29 @@ func (tc *TumblrClient) resyncDMBlock(portal *bridgev2.Portal) {
 	portalKey := portal.PortalKey
 	revision := tc.dmBlockRevision.Load()
 	go func() {
-		refresh := func(ctx context.Context) (*bridgev2.ChatInfo, error) {
+		refresh := func(ctx context.Context) (bool, bool, error) {
 			if _, loaded := tc.dmBlockResyncInFlight.LoadOrStore(portalKey, true); loaded {
-				return nil, nil
+				return false, false, nil
 			}
 			defer tc.dmBlockResyncInFlight.Delete(portalKey)
 			if last, ok := tc.dmBlockResyncLast.Load(portalKey); ok && time.Since(last.(time.Time)) < 10*time.Minute {
-				return nil, nil
+				return false, false, nil
 			}
 			if !tc.beginOwnedOperation() {
-				return nil, errTumblrClientRetired
+				return false, false, errTumblrClientRetired
 			}
 			defer tc.endOwnedOperation()
 			if err := tc.requireLoggedIn(); err != nil {
-				return nil, err
+				return false, false, err
 			}
 			client, err := tc.tumblrClient()
 			if err != nil {
-				return nil, err
+				return false, false, err
 			}
 			if time.Now().UnixNano() < tc.dmBlockRetryAfter.Load() {
-				return nil, nil
+				return false, false, nil
 			}
-			blockedBlogs, err := tc.blockedBlogUUIDs(ctx, client, owner, false)
+			blockedBlogs, _, err := tc.blockedBlogUUIDs(ctx, client, owner, false)
 			if err != nil {
 				if ctx.Err() == nil {
 					retryAfter := time.Now().Add(30 * time.Second).UnixNano()
@@ -120,56 +124,117 @@ func (tc *TumblrClient) resyncDMBlock(portal *bridgev2.Portal) {
 						}
 					}
 				}
-				return nil, tc.handleRemoteError(err)
+				return false, false, tc.handleRemoteError(err)
 			}
-			blocked := blockedBlogs[peer]
-			return &bridgev2.ChatInfo{UserBlocked: &blocked}, nil
+			return blockedBlogs[peer], true, nil
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
-		info, err := refresh(ctx)
-		if err != nil || info == nil {
+		blocked, ok, err := refresh(ctx)
+		if err != nil || !ok {
 			return
 		}
-		tc.userLogin.QueueRemoteEvent(&simplevent.ChatResync{
-			EventMeta: simplevent.EventMeta{Type: bridgev2.RemoteEventChatResync, PortalKey: portalKey},
-			GetChatInfoFunc: func(ctx context.Context, current *bridgev2.Portal) (*bridgev2.ChatInfo, error) {
-				if tc.dmBlockRevision.Load() != revision {
-					return nil, nil
-				}
-				currentOwner, currentPeer, err := tc.blockTarget(current)
-				if err != nil || currentOwner != owner || currentPeer != peer || current.MXID != roomID {
-					return nil, errors.New("block target changed before refresh")
-				}
-				if err = tc.requireLoggedIn(); err != nil {
-					return nil, err
-				}
-				tc.dmBlockResyncLast.Store(portalKey, time.Now())
-				return info, nil
-			},
-		})
+		tc.queueDMBlockResync(portalKey, owner, peer, roomID, revision, blocked)
 	}()
 }
 
-func (tc *TumblrClient) blockedBlogUUIDs(ctx context.Context, client *tumblr.Client, owner string, fresh bool) (map[string]bool, error) {
+func (tc *TumblrClient) applyDMBlockState(
+	portalKey networkid.PortalKey,
+	owner, peer string,
+	roomID id.RoomID,
+	revision uint64,
+	blocked bool,
+) {
+	if !tc.beginOwnedOperation() {
+		return
+	}
+	go func() {
+		defer tc.endOwnedOperation()
+		tc.queueDMBlockResync(portalKey, owner, peer, roomID, revision, blocked)
+	}()
+}
+
+func (tc *TumblrClient) queueDMBlockResync(
+	portalKey networkid.PortalKey,
+	owner, peer string,
+	roomID id.RoomID,
+	revision uint64,
+	blocked bool,
+) {
+	tc.userLogin.QueueRemoteEvent(&simplevent.ChatResync{
+		EventMeta: simplevent.EventMeta{Type: bridgev2.RemoteEventChatResync, PortalKey: portalKey},
+		GetChatInfoFunc: func(ctx context.Context, current *bridgev2.Portal) (*bridgev2.ChatInfo, error) {
+			if tc.dmBlockRevision.Load() != revision {
+				return nil, nil
+			}
+			currentOwner, currentPeer, err := tc.blockTarget(current)
+			if err != nil || currentOwner != owner || currentPeer != peer || current.MXID != roomID {
+				return nil, errors.New("block target changed before refresh")
+			}
+			if err = tc.requireLoggedIn(); err != nil {
+				return nil, err
+			}
+			tc.dmBlockResyncLast.Store(portalKey, time.Now())
+			info := &bridgev2.ChatInfo{UserBlocked: &blocked}
+			if blocked && !current.UserBlocked {
+				info.ExtraUpdates = func(updateCtx context.Context, portal *bridgev2.Portal) bool {
+					tc.pausePortalBackfillTask(updateCtx, portal.PortalKey)
+					return false
+				}
+			} else if !blocked && current.UserBlocked {
+				info.ExtraUpdates = func(updateCtx context.Context, portal *bridgev2.Portal) bool {
+					tc.rearmPortalBackfillTask(updateCtx, portal.PortalKey)
+					return false
+				}
+			}
+			return info, nil
+		},
+	})
+}
+
+func (tc *TumblrClient) clearListedDMBlock(ctx context.Context, conversationID string, listBlockRevision uint64) {
+	if tc == nil || tc.connector == nil || tc.connector.Bridge == nil || !validRemoteID(conversationID) {
+		return
+	}
+	portalKey := tc.portalKey(conversationID)
+	portal, err := tc.connector.Bridge.GetExistingPortalByKey(ctx, portalKey)
+	if err != nil || portal == nil || portal.MXID == "" || !portal.UserBlocked {
+		return
+	}
+	owner, peer, targetErr := tc.blockTarget(portal)
+	if targetErr != nil || tc.dmBlockRevision.Load() != listBlockRevision {
+		return
+	}
+	tc.invalidateBlockedBlogCache()
+	tc.applyDMBlockState(portalKey, owner, peer, portal.MXID, listBlockRevision, false)
+}
+
+func (tc *TumblrClient) invalidateBlockedBlogCache() {
+	tc.dmBlockCacheEpoch.Add(1)
+}
+
+func (tc *TumblrClient) blockedBlogUUIDs(ctx context.Context, client *tumblr.Client, owner string, fresh bool) (map[string]bool, uint64, error) {
 	select {
 	case tc.dmBlockListSem <- struct{}{}:
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, 0, ctx.Err()
 	}
 	defer func() { <-tc.dmBlockListSem }()
 	revision := tc.dmBlockRevision.Load()
-	if !fresh && tc.dmBlockList != nil && tc.dmBlockListRevision == revision && time.Since(tc.dmBlockListTime) < time.Hour {
-		return tc.dmBlockList, nil
+	epoch := tc.dmBlockCacheEpoch.Load()
+	if !fresh && tc.dmBlockList != nil && tc.dmBlockListRevision == revision && tc.dmBlockListEpoch == epoch && time.Since(tc.dmBlockListTime) < time.Hour {
+		return tc.dmBlockList, revision, nil
 	}
 	blogs, err := client.ListBlockedBlogs(ctx, owner)
 	if err != nil {
-		return nil, err
+		return nil, revision, err
 	}
 	blocked := make(map[string]bool, len(blogs))
 	for _, blog := range blogs {
 		blocked[blog.UUID] = true
 	}
-	tc.dmBlockList, tc.dmBlockListTime, tc.dmBlockListRevision = blocked, time.Now(), revision
-	return blocked, nil
+	if tc.dmBlockRevision.Load() == revision && tc.dmBlockCacheEpoch.Load() == epoch {
+		tc.dmBlockList, tc.dmBlockListTime, tc.dmBlockListRevision, tc.dmBlockListEpoch = blocked, time.Now(), revision, epoch
+	}
+	return blocked, revision, nil
 }

@@ -69,7 +69,17 @@ func (tc *TumblrClient) syncConversationByIDWithSubmissionLock(
 		if job.NextAttemptAt.After(time.Now()) {
 			return nil, errTumblrConversationJobSuperseded
 		}
-		return nil, tc.handleRemoteConversationDelete(ctx, conversationID, job.Revision)
+		return nil, tc.handleRemoteConversationDelete(ctx, conversationID, job.Revision, nil)
+	}
+	if check, ok := ctx.Value(conversationBlockCheckKey{}).(*conversationBlockCheck); ok && check != nil && job != nil {
+		if check.err == nil && check.revision != tc.dmBlockRevision.Load() {
+			return nil, fmt.Errorf("tumblr block state changed during conversation deletion check")
+		}
+		var confirmedErr error
+		if check.err != nil || check.blocked {
+			confirmedErr = check.probeErr
+		}
+		return nil, tc.handleRemoteConversationDelete(ctx, conversationID, job.Revision, confirmedErr)
 	}
 
 	if err := tc.requireLoggedInForContext(ctx); err != nil {
@@ -87,7 +97,7 @@ func (tc *TumblrClient) syncConversationByIDWithSubmissionLock(
 	if err != nil {
 		return nil, err
 	}
-	conversation, fetchedHeadMessageID, err := tc.fetchConversationForSync(
+	conversation, fetchedHeadMessageID, initialBackfillCursor, err := tc.fetchConversationForSync(
 		ctx,
 		client,
 		meta.SelectedBlogName,
@@ -109,7 +119,7 @@ func (tc *TumblrClient) syncConversationByIDWithSubmissionLock(
 			if err != nil {
 				return nil, err
 			}
-			conversation, fetchedHeadMessageID, err = tc.fetchConversationForSync(
+			conversation, fetchedHeadMessageID, initialBackfillCursor, err = tc.fetchConversationForSync(
 				ctx,
 				client,
 				meta.SelectedBlogName,
@@ -135,7 +145,7 @@ func (tc *TumblrClient) syncConversationByIDWithSubmissionLock(
 					return nil, fmt.Errorf("missing Tumblr conversation cleanup was not persisted")
 				}
 			}
-			return nil, tc.handleRemoteConversationDelete(ctx, conversationID, job.Revision)
+			return nil, tc.handleRemoteConversationDelete(ctx, conversationID, job.Revision, err)
 		}
 		if tumblr.IsAuthError(err) {
 			return nil, tc.handleRemoteError(err)
@@ -148,7 +158,7 @@ func (tc *TumblrClient) syncConversationByIDWithSubmissionLock(
 			Int("message_count", len(conversation.Messages.Data)).
 			Msg("Fetched pushed Tumblr conversation")
 	}
-	return tc.prepareConversationDelivery(ctx, conversation, true, fetchedHeadMessageID)
+	return tc.prepareConversationDelivery(ctx, conversation, true, fetchedHeadMessageID, initialBackfillCursor)
 }
 
 func (tc *TumblrClient) fetchConversationForSync(
@@ -157,18 +167,18 @@ func (tc *TumblrClient) fetchConversationForSync(
 	selectedBlogName string,
 	listConversation tumblr.Conversation,
 	limit int,
-) (tumblr.Conversation, string, error) {
+) (tumblr.Conversation, string, string, error) {
 	conversationID := listConversation.ID
 	if !validRemoteID(conversationID) {
-		return tumblr.Conversation{}, "", fmt.Errorf("tumblr conversation ID is invalid")
+		return tumblr.Conversation{}, "", "", fmt.Errorf("tumblr conversation ID is invalid")
 	}
 	if tc == nil || tc.connector == nil || tc.connector.Bridge == nil || tc.connector.DB == nil || tc.userLogin == nil {
-		return tumblr.Conversation{}, "", fmt.Errorf("tumblr bridge is unavailable")
+		return tumblr.Conversation{}, "", "", fmt.Errorf("tumblr bridge is unavailable")
 	}
 	portalKey := tc.portalKey(conversationID)
 	portal, err := tc.connector.Bridge.GetExistingPortalByKey(ctx, portalKey)
 	if err != nil {
-		return tumblr.Conversation{}, "", fmt.Errorf("failed to load Tumblr portal before conversation sync: %w", err)
+		return tumblr.Conversation{}, "", "", fmt.Errorf("failed to load Tumblr portal before conversation sync: %w", err)
 	}
 	catchUpExistingPortal := portal != nil && portal.Portal != nil && portal.MXID != ""
 	previousCompletedHeadMessageID := ""
@@ -177,7 +187,7 @@ func (tc *TumblrClient) fetchConversationForSync(
 	if catchUpExistingPortal {
 		state, stateErr := tc.connector.DB.ConversationSync.Get(ctx, tc.userLogin.ID, conversationID)
 		if stateErr != nil {
-			return tumblr.Conversation{}, "", fmt.Errorf("failed to load Tumblr conversation sync boundary: %w", stateErr)
+			return tumblr.Conversation{}, "", "", fmt.Errorf("failed to load Tumblr conversation sync boundary: %w", stateErr)
 		}
 		if state != nil && validRemoteID(state.CompletedHeadMessageID) {
 			previousCompletedHeadMessageID = state.CompletedHeadMessageID
@@ -197,12 +207,12 @@ func (tc *TumblrClient) fetchConversationForSync(
 			if page > 0 && tumblr.IsNotFound(err) {
 				// Page one already proved that the conversation exists. A later
 				// cursor disappearing is retryable and must not delete a live room.
-				return tumblr.Conversation{}, "", fmt.Errorf("tumblr conversation history page disappeared during sync")
+				return tumblr.Conversation{}, "", "", fmt.Errorf("tumblr conversation history page disappeared during sync")
 			}
-			return tumblr.Conversation{}, "", err
+			return tumblr.Conversation{}, "", "", err
 		}
 		if err = validateConversationHistoryResponse(conversationID, resp); err != nil {
-			return tumblr.Conversation{}, "", err
+			return tumblr.Conversation{}, "", "", err
 		}
 		if page == 0 {
 			conversation = mergeConversationHistoryForSync(listConversation, resp)
@@ -214,37 +224,41 @@ func (tc *TumblrClient) fetchConversationForSync(
 		messagePages = append(messagePages, pageMessages)
 		scan.addPage(pageMessages)
 		if !catchUpExistingPortal {
+			nextBefore, cursorErr := resp.NextBefore()
+			if cursorErr != nil {
+				return tumblr.Conversation{}, "", "", cursorErr
+			}
 			conversation.Messages.Data = aggregateConversationMessagePages(messagePages)
-			return conversation, fetchedHeadMessageID, nil
+			return conversation, fetchedHeadMessageID, strings.TrimSpace(nextBefore), nil
 		}
 		if conversationPageContainsMessageID(pageMessages, previousCompletedHeadMessageID) {
 			conversation.Messages.Data = aggregateConversationMessagePages(messagePages)
-			return conversation, fetchedHeadMessageID, nil
+			return conversation, fetchedHeadMessageID, "", nil
 		}
 		if previousCompletedHeadMessageID != "" && conversationPageReachesTime(pageMessages, previousCompletedAt.Add(-conversationBoundaryTimeSlack)) {
 			tc.logUnfinishedConversationHistoryScan(scan, "boundary_time_passed")
 			conversation.Messages.Data = aggregateConversationMessagePages(messagePages)
-			return conversation, fetchedHeadMessageID, nil
+			return conversation, fetchedHeadMessageID, "", nil
 		}
 		nextBefore, cursorErr := resp.NextBefore()
 		if cursorErr != nil {
-			return tumblr.Conversation{}, "", cursorErr
+			return tumblr.Conversation{}, "", "", cursorErr
 		}
 		nextBefore = strings.TrimSpace(nextBefore)
 		if nextBefore == "" {
 			conversation.Messages.Data = aggregateConversationMessagePages(messagePages)
-			return conversation, fetchedHeadMessageID, nil
+			return conversation, fetchedHeadMessageID, "", nil
 		}
 		if _, duplicate := seenCursors[nextBefore]; duplicate {
 			tc.logUnfinishedConversationHistoryScan(scan, "cursor_repeated")
-			return tumblr.Conversation{}, "", fmt.Errorf("tumblr conversation history cursor repeated")
+			return tumblr.Conversation{}, "", "", fmt.Errorf("tumblr conversation history cursor repeated")
 		}
 		seenCursors[nextBefore] = struct{}{}
 		before = nextBefore
 	}
 	tc.logUnfinishedConversationHistoryScan(scan, "catchup_limit")
 	conversation.Messages.Data = aggregateConversationMessagePages(messagePages)
-	return conversation, fetchedHeadMessageID, nil
+	return conversation, fetchedHeadMessageID, "", nil
 }
 
 func (tc *TumblrClient) maxCatchupPages(limit int) int {
@@ -526,6 +540,7 @@ func (tc *TumblrClient) prepareConversationDelivery(
 	conversation tumblr.Conversation,
 	forceChatResync bool,
 	fetchedHeadMessageID string,
+	initialBackfillCursor string,
 ) (*conversationDelivery, error) {
 	if !validRemoteID(conversation.ID) {
 		return nil, fmt.Errorf("tumblr conversation ID is invalid")
@@ -552,6 +567,7 @@ func (tc *TumblrClient) prepareConversationDelivery(
 		portalKey,
 		conversation,
 		firstSeen,
+		initialBackfillCursor,
 	); err != nil {
 		tc.forgetSeenConversation(conversation.ID)
 		return nil, err
@@ -574,6 +590,7 @@ func (tc *TumblrClient) ensureConversationPortalForSync(
 	portalKey networkid.PortalKey,
 	conversation tumblr.Conversation,
 	forceResync bool,
+	initialBackfillCursor string,
 ) error {
 	return tc.withPortalMutationLock(ctx, func() error {
 		// Portal identity is committed synchronously while coordinated. Framework
@@ -622,15 +639,25 @@ func (tc *TumblrClient) ensureConversationPortalForSync(
 			return err
 		}
 		if portal.MXID == "" {
-			if err = portal.CreateMatrixRoom(mutationCtx, tc.userLogin, tc.chatInfoFromConversation(conversation)); err != nil {
+			if err = portal.CreateMatrixRoom(mutationCtx, tc.userLogin, tc.chatInfoFromConversation(conversation, initialBackfillCursor != "")); err != nil {
 				return fmt.Errorf("failed to create Tumblr conversation room: %w", err)
+			}
+			if initialBackfillCursor != "" {
+				tc.seedInitialBackfillCursor(mutationCtx, portalKey, initialBackfillCursor)
 			}
 			return tc.confirmTumblrPortalExists(mutationCtx, portalKey)
 		}
-		info := tc.chatInfoFromConversation(conversation)
+		info := tc.chatInfoFromConversation(conversation, false)
+		wasBlocked := portal.UserBlocked
+		if wasBlocked {
+			unblocked := false
+			info.UserBlocked = &unblocked
+			tc.invalidateBlockedBlogCache()
+		}
 		nameApplied := info.Name == nil || (portal.NameSet && portal.Name == *info.Name)
 		avatarApplied := info.Avatar == nil || (portal.AvatarSet && portal.AvatarMXC != "" && portal.AvatarID == info.Avatar.ID)
-		if !forceResync && !metadataChanged && nameApplied && avatarApplied {
+		if !forceResync && !metadataChanged && !wasBlocked && nameApplied && avatarApplied {
+			tc.rearmPortalBackfillTask(mutationCtx, portalKey)
 			return nil
 		}
 		portal.UpdateInfo(mutationCtx, info, tc.userLogin, nil, time.Time{})
@@ -639,6 +666,9 @@ func (tc *TumblrClient) ensureConversationPortalForSync(
 		}
 		if err = portal.Save(mutationCtx); err != nil {
 			return fmt.Errorf("failed to save updated Tumblr conversation room: %w", err)
+		}
+		if !portal.UserBlocked {
+			tc.rearmPortalBackfillTask(mutationCtx, portalKey)
 		}
 		return tc.confirmTumblrPortalExists(mutationCtx, portalKey)
 	})
@@ -918,7 +948,7 @@ func (tc *TumblrClient) convertTumblrMessage(message tumblr.Message) *bridgev2.C
 	return msgconv.ConvertTumblrMessage(message)
 }
 
-func (tc *TumblrClient) chatInfoFromConversation(conversation tumblr.Conversation) *bridgev2.ChatInfo {
+func (tc *TumblrClient) chatInfoFromConversation(conversation tumblr.Conversation, canBackfill bool) *bridgev2.ChatInfo {
 	roomType := database.RoomTypeDM
 	if tc.validParticipantCount(conversation) > 2 {
 		roomType = database.RoomTypeGroupDM
@@ -927,7 +957,7 @@ func (tc *TumblrClient) chatInfoFromConversation(conversation tumblr.Conversatio
 	info := &bridgev2.ChatInfo{
 		Type:        &roomType,
 		Members:     tc.chatMembersFromConversation(conversation),
-		CanBackfill: true,
+		CanBackfill: canBackfill,
 		ExtraUpdates: conversationPortalMetadataUpdater(
 			conversation.ID,
 			tc.conversationParticipantHash(conversation),

@@ -177,6 +177,9 @@ func (tc *TumblrClient) inboundSyncLoop(generation *connectionGeneration, wake <
 			} else {
 				headProbeFailures = 0
 				tc.setRemoteUnavailable(generation, nil)
+				if !tc.remoteForbidden.Load() && tc.backfillRearmPending.CompareAndSwap(true, false) {
+					tc.rearmPausedBackfillTasks(ctx, generation)
+				}
 				tc.setRemoteForbidden(generation, nil)
 				if changed {
 					headProbeHotUntil = now.Add(tumblrConversationHeadProbeHotWindow)
@@ -264,6 +267,7 @@ func (tc *TumblrClient) probeChangedConversationHeads(ctx context.Context, obser
 		return 0, false, err
 	}
 	// The official client polls one server-sized first page without a limit.
+	listBlockRevision := tc.dmBlockRevision.Load()
 	resp, err := client.ListConversations(ctx, meta.SelectedBlogUUID, 0)
 	if err != nil {
 		return 0, false, tc.handleRemoteError(err)
@@ -277,6 +281,7 @@ func (tc *TumblrClient) probeChangedConversationHeads(ctx context.Context, obser
 		if !validRemoteID(conversation.ID) {
 			continue
 		}
+		tc.clearListedDMBlock(ctx, conversation.ID, listBlockRevision)
 		tc.bridgeListedReadReceipt(ctx, conversation)
 		headMessageID := conversationPageHeadMessageID(conversation.Messages.Data)
 		if !validRemoteID(headMessageID) {
@@ -380,7 +385,7 @@ func (tc *TumblrClient) processDueConversationJobs(ctx context.Context, limit in
 
 	processed := 0
 	for ctx.Err() == nil && (limit <= 0 || processed < limit) {
-		if tc.rateLimitRemaining() > 0 {
+		if tc.rateLimitRemaining() > 0 || tc.remoteForbidden.Load() {
 			return nil
 		}
 		job, err := tc.connector.DB.Jobs.GetNextDue(ctx, tc.userLogin.ID, time.Now())
@@ -410,11 +415,17 @@ func (tc *TumblrClient) processSelectedConversationJob(
 	client, err := tc.tumblrClient()
 	if err == nil {
 		var blocked map[string]bool
-		blocked, err = tc.blockedBlogUUIDs(ctx, client, check.owner, true)
+		var revision uint64
+		blocked, revision, err = tc.blockedBlogUUIDs(ctx, client, check.owner, true)
 		check.blocked = blocked[check.peer]
+		check.revision = revision
 	}
 	check.err = tc.handleRemoteError(err)
-	return tc.processSelectedConversationJobWithBlockCheck(context.WithValue(ctx, conversationBlockCheckKey{}, check), selected)
+	err = tc.processSelectedConversationJobWithBlockCheck(context.WithValue(ctx, conversationBlockCheckKey{}, check), selected)
+	if err == nil && check.err == nil && check.blocked {
+		tc.applyDMBlockState(check.portalKey, check.owner, check.peer, check.roomID, check.revision, true)
+	}
+	return err
 }
 
 func (tc *TumblrClient) processSelectedConversationJobWithBlockCheck(
@@ -536,6 +547,7 @@ func (tc *TumblrClient) reconcileConversationHead(ctx context.Context) error {
 	seenCursors := make(map[string]struct{})
 	newWatermark := previousWatermark
 	for page := 0; page < maxConversationListPages; page++ {
+		listBlockRevision := tc.dmBlockRevision.Load()
 		resp, fetchErr := client.ListConversationsBefore(ctx, meta.SelectedBlogUUID, limit, before)
 		if fetchErr != nil {
 			return tc.handleRemoteError(fetchErr)
@@ -548,6 +560,7 @@ func (tc *TumblrClient) reconcileConversationHead(ctx context.Context) error {
 			if !validRemoteID(conversation.ID) {
 				continue
 			}
+			tc.clearListedDMBlock(ctx, conversation.ID, listBlockRevision)
 			tc.bridgeListedReadReceipt(ctx, conversation)
 			if conversation.LastModifiedTimestamp > newWatermark {
 				newWatermark = conversation.LastModifiedTimestamp
@@ -603,6 +616,7 @@ func (tc *TumblrClient) reconcileConversationDeletions(ctx context.Context) erro
 	seenCursors := make(map[string]struct{})
 	remoteConversationIDs := make(map[string]struct{})
 	for page := 0; page < maxConversationListPages; page++ {
+		listBlockRevision := tc.dmBlockRevision.Load()
 		resp, fetchErr := client.ListConversationsBefore(ctx, meta.SelectedBlogUUID, limit, before)
 		if fetchErr != nil {
 			return tc.handleRemoteError(fetchErr)
@@ -613,6 +627,7 @@ func (tc *TumblrClient) reconcileConversationDeletions(ctx context.Context) erro
 		for _, conversation := range resp.Conversations {
 			if validRemoteID(conversation.ID) {
 				remoteConversationIDs[conversation.ID] = struct{}{}
+				tc.clearListedDMBlock(ctx, conversation.ID, listBlockRevision)
 			}
 		}
 		nextBefore, cursorErr := resp.NextBefore()
@@ -658,6 +673,13 @@ func (tc *TumblrClient) enqueueMissingConversationChecks(
 			continue
 		}
 		if _, present := remoteConversationIDs[conversationID]; present {
+			continue
+		}
+		portal, portalErr := tc.connector.Bridge.GetExistingPortalByKey(ctx, userPortal.Portal)
+		if portalErr != nil {
+			return fmt.Errorf("failed to load Tumblr portal for deletion reconciliation: %w", portalErr)
+		}
+		if portal != nil && portal.UserBlocked {
 			continue
 		}
 		// List absence only selects a candidate. The durable job must confirm a

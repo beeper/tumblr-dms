@@ -24,7 +24,7 @@ func (tc *TumblrClient) HandleMatrixReadReceipt(ctx context.Context, msg *bridge
 		return err
 	}
 	tc.resyncDMBlock(msg.Portal)
-	if !msg.ReadUpTo.After(msg.LastRead) {
+	if !msg.ReadUpTo.After(msg.LastRead) || msg.Portal.UserBlocked {
 		return nil
 	}
 	return tc.markConversationRead(ctx, conversationID)

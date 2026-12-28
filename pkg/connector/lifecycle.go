@@ -171,20 +171,29 @@ func (tc *TumblrClient) isCurrentGeneration(generation *connectionGeneration) bo
 	return current && generation.ctx.Err() == nil
 }
 
+func (tc *TumblrClient) cancelCurrentGenerationLocked(generation *connectionGeneration, state status.BridgeState) bool {
+	if generation == nil || tc.generation != generation || generation.ctx.Err() != nil {
+		return false
+	}
+	generation.cancel()
+	if state.StateEvent == status.StateBadCredentials {
+		tc.loggedIn.Store(false)
+	}
+	return true
+}
+
 func (tc *TumblrClient) failGeneration(generation *connectionGeneration, state status.BridgeState) {
 	if generation == nil {
 		return
 	}
+	tc.stateLock.Lock()
 	tc.generationLock.Lock()
-	isCurrent := tc.generation == generation && generation.ctx.Err() == nil
+	isCurrent := tc.cancelCurrentGenerationLocked(generation, state)
 	tc.generationLock.Unlock()
+	tc.stateLock.Unlock()
 	if !isCurrent {
 		return
 	}
-	if state.StateEvent == status.StateBadCredentials {
-		tc.setLoggedIn(false)
-	}
-	generation.cancel()
 	tc.sendBridgeState(state)
 }
 
