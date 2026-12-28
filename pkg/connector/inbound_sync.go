@@ -25,6 +25,7 @@ const (
 	tumblrJobRetryBase                   = 2 * time.Second
 	tumblrJobRetryMax                    = 5 * time.Minute
 	tumblrRateLimitCooldown              = 5 * time.Minute
+	tumblrBackfillRearmMaxRetries        = 3
 )
 
 var (
@@ -127,6 +128,7 @@ func (tc *TumblrClient) inboundSyncLoop(generation *connectionGeneration, wake <
 	observedHeads := make(map[string]string)
 	headProbeHotUntil := time.Time{}
 	headProbeFailures := 0
+	backfillRearmFailures := 0
 	deletionReconcile := time.NewTimer(jitterDuration(
 		tumblrDeletionReconciliationStart,
 		tumblrDeletionReconciliationStart,
@@ -177,8 +179,21 @@ func (tc *TumblrClient) inboundSyncLoop(generation *connectionGeneration, wake <
 			} else {
 				headProbeFailures = 0
 				tc.setRemoteUnavailable(generation, nil)
-				if !tc.remoteForbidden.Load() && tc.backfillRearmPending.CompareAndSwap(true, false) {
-					tc.rearmPausedBackfillTasks(ctx, generation)
+				if !tc.remoteForbidden.Load() {
+					if tc.backfillRearmPending.CompareAndSwap(true, false) {
+						if tc.rearmPausedBackfillTasks(ctx, generation) {
+							backfillRearmFailures = 0
+						} else if ctx.Err() != nil || !tc.isCurrentGeneration(generation) {
+							tc.backfillRearmPending.Store(true)
+						} else {
+							backfillRearmFailures++
+							if backfillRearmFailures < tumblrBackfillRearmMaxRetries {
+								tc.backfillRearmPending.Store(true)
+							}
+						}
+					} else {
+						backfillRearmFailures = 0
+					}
 				}
 				tc.setRemoteForbidden(generation, nil)
 				if changed {
