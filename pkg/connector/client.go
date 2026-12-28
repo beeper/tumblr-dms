@@ -29,10 +29,12 @@ type TumblrClient struct {
 	dmBlockResyncInFlight sync.Map
 	dmBlockRetryAfter     atomic.Int64
 	dmBlockRevision       atomic.Uint64
+	dmBlockCacheEpoch     atomic.Uint64
 	dmBlockListSem        chan struct{}
 	dmBlockList           map[string]bool
 	dmBlockListTime       time.Time
 	dmBlockListRevision   uint64
+	dmBlockListEpoch      uint64
 
 	connector          *TumblrConnector
 	userLogin          *bridgev2.UserLogin
@@ -241,8 +243,9 @@ func (tc *TumblrClient) setRemoteForbidden(generation *connectionGeneration, err
 	}
 	tc.sendLiveConnectionState(generation)
 	if !forbidden {
+		tc.wakeInboundSync()
+		tc.backfillRearmPending.Store(false)
 		tc.rearmPausedBackfillTasks(generation.ctx, generation)
-		tc.backfillRearmPending.Store(true)
 	}
 }
 
@@ -425,15 +428,15 @@ func (tc *TumblrClient) Connect(_ context.Context) {
 	}
 	defer tc.endOwnedOperation()
 	generation := tc.replaceConnectionGeneration()
-	tc.pushRegistrationDown.Store(nil)
-	tc.remoteForbidden.Store(false)
-	tc.backfillRearmPending.Store(false)
-	tc.remoteUnavailable.Store(false)
 	if !tc.setGenerationLoggedIn(generation, true) {
 		generation.cancel()
 		generation.wg.Done()
 		return
 	}
+	tc.pushRegistrationDown.Store(nil)
+	tc.remoteForbidden.Store(false)
+	tc.backfillRearmPending.Store(false)
+	tc.remoteUnavailable.Store(false)
 	tc.sendBridgeState(status.BridgeState{StateEvent: status.StateConnecting})
 	go tc.runConnectionGeneration(generation)
 }
@@ -456,7 +459,6 @@ func (tc *TumblrClient) runConnectionGeneration(generation *connectionGeneration
 		return
 	}
 	var userInfo *tumblr.UserInfoResponse
-	hadBlockedRetry := false
 	for attempt := 0; ; attempt++ {
 		var unexpectedCode status.BridgeStateErrorCode = "tumblr-bootstrap-failed"
 		err = client.BootstrapIfNeeded(ctx)
@@ -482,15 +484,10 @@ func (tc *TumblrClient) runConnectionGeneration(generation *connectionGeneration
 			return
 		}
 		if state.StateEvent == status.StateBadCredentials {
-			hadBlockedRetry = true
 			tc.setGenerationLoggedIn(generation, false)
 		}
 		if tc.isCurrentGeneration(generation) {
-			isForbidden := state.Error == "tumblr-requests-forbidden"
-			if isForbidden {
-				hadBlockedRetry = true
-			}
-			tc.remoteForbidden.Store(isForbidden)
+			tc.remoteForbidden.Store(state.Error == "tumblr-requests-forbidden")
 		}
 		delay := tumblrConnectRetryDelay(attempt)
 		if log := tc.log(); log != nil {
@@ -535,9 +532,7 @@ func (tc *TumblrClient) runConnectionGeneration(generation *connectionGeneration
 			log.Warn().Err(err).Msg("Failed to save refreshed Tumblr account")
 		}
 	}
-	if hadBlockedRetry {
-		tc.backfillRearmPending.Store(true)
-	}
+	tc.backfillRearmPending.Store(false)
 	tc.ensureInboundSyncStarted(generation)
 	tc.startPushSupervisor(generation)
 	tc.startOutboundSync(generation)
@@ -788,7 +783,9 @@ func (tc *TumblrClient) GetChatInfo(ctx context.Context, portal *bridgev2.Portal
 			return nil, tc.handleRemoteError(remoteErr)
 		}
 		if resp != nil && resp.Conversation != nil {
-			return tc.chatInfoFromConversation(*resp.Conversation), nil
+			nextBefore, _ := resp.NextBefore()
+			canBackfill := portal.MXID == "" && strings.TrimSpace(nextBefore) != ""
+			return tc.chatInfoFromConversation(*resp.Conversation, canBackfill), nil
 		}
 	}
 	roomType := database.RoomTypeDM

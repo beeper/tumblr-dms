@@ -23,8 +23,11 @@ const maxBlockCheckAttempts = 3
 type conversationBlockCheckKey struct{}
 
 type conversationBlockCheck struct {
+	portalKey   networkid.PortalKey
 	owner, peer string
 	roomID      id.RoomID
+	revision    uint64
+	probeErr    error
 	blocked     bool
 	err         error
 }
@@ -56,13 +59,14 @@ func (tc *TumblrClient) resumeRemoteConversationDeleteWithSubmissionLock(
 		}
 		return nil
 	}
-	return tc.handleRemoteConversationDelete(ctx, conversationID, job.Revision)
+	return tc.handleRemoteConversationDelete(ctx, conversationID, job.Revision, nil)
 }
 
 func (tc *TumblrClient) handleRemoteConversationDelete(
 	ctx context.Context,
 	conversationID string,
 	expectedRevision int64,
+	confirmedNotFoundErr error,
 ) error {
 	if !validRemoteID(conversationID) {
 		return fmt.Errorf("tumblr conversation ID is invalid")
@@ -81,24 +85,28 @@ func (tc *TumblrClient) handleRemoteConversationDelete(
 	if err != nil {
 		return err
 	}
-	response, probeErr := client.GetConversationBefore(ctx, meta.SelectedBlogName, conversationID, 1, "")
+	probeErr := confirmedNotFoundErr
 	if probeErr == nil {
-		if err = validateConversationHistoryResponse(conversationID, response); err != nil {
-			return fmt.Errorf("failed to validate Tumblr conversation before deletion: %w", err)
+		response, err := client.GetConversationBefore(ctx, meta.SelectedBlogName, conversationID, 1, "")
+		probeErr = err
+		if probeErr == nil {
+			if err = validateConversationHistoryResponse(conversationID, response); err != nil {
+				return fmt.Errorf("failed to validate Tumblr conversation before deletion: %w", err)
+			}
+			// A push or direct probe that proves the conversation exists must cancel
+			// any stale delete continuation before normal sync runs again.
+			if err = tc.connector.DB.Jobs.PutLiveConversation(ctx, tc.userLogin.ID, conversationID); err != nil {
+				return fmt.Errorf("failed to cancel stale Tumblr conversation deletion: %w", err)
+			}
+			tc.wakeInboundSync()
+			return nil
 		}
-		// A push or direct probe that proves the conversation exists must cancel
-		// any stale delete continuation before normal sync runs again.
-		if err = tc.connector.DB.Jobs.PutLiveConversation(ctx, tc.userLogin.ID, conversationID); err != nil {
-			return fmt.Errorf("failed to cancel stale Tumblr conversation deletion: %w", err)
+		if !tumblr.IsNotFound(probeErr) {
+			if tumblr.IsAuthError(probeErr) {
+				return tc.handleRemoteError(probeErr)
+			}
+			return fmt.Errorf("failed to confirm deleted Tumblr conversation: %w", probeErr)
 		}
-		tc.wakeInboundSync()
-		return nil
-	}
-	if !tumblr.IsNotFound(probeErr) {
-		if tumblr.IsAuthError(probeErr) {
-			return tc.handleRemoteError(probeErr)
-		}
-		return fmt.Errorf("failed to confirm deleted Tumblr conversation: %w", probeErr)
 	}
 	// Outbound recovery can discover the deletion before a sync job exists.
 	// Persist the cleanup continuation before terminalizing sends so a crash or
@@ -154,7 +162,7 @@ func (tc *TumblrClient) handleRemoteConversationDelete(
 		if targetErr == nil && portal.MXID != "" {
 			if !ok {
 				tc.wakeInboundSync()
-				return &conversationBlockCheck{owner: owner, peer: peer, roomID: portal.MXID}
+				return &conversationBlockCheck{portalKey: portal.PortalKey, owner: owner, peer: peer, roomID: portal.MXID, probeErr: probeErr}
 			}
 			if check.owner != owner || check.peer != peer || check.roomID != portal.MXID {
 				return fmt.Errorf("tumblr deletion target changed during block check")
@@ -166,7 +174,10 @@ func (tc *TumblrClient) handleRemoteConversationDelete(
 				return fmt.Errorf("failed to check Tumblr blocks before conversation deletion: %w", check.err)
 			}
 			if check.blocked {
-				tc.resyncDMBlock(portal)
+				if check.revision != tc.dmBlockRevision.Load() {
+					return fmt.Errorf("tumblr block state changed during deletion check")
+				}
+				tc.pausePortalBackfillTask(ctx, portal.PortalKey)
 				return nil
 			}
 		}
