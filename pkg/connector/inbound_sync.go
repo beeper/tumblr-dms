@@ -178,7 +178,9 @@ func (tc *TumblrClient) inboundSyncLoop(generation *connectionGeneration, wake <
 				headProbeFailures = 0
 				tc.setRemoteUnavailable(generation, nil)
 				if !tc.remoteForbidden.Load() && tc.backfillRearmPending.CompareAndSwap(true, false) {
-					tc.rearmPausedBackfillTasks(ctx, generation)
+					if !tc.rearmPausedBackfillTasks(ctx, generation) {
+						tc.backfillRearmPending.Store(true)
+					}
 				}
 				tc.setRemoteForbidden(generation, nil)
 				if changed {

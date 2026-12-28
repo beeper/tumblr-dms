@@ -64,6 +64,7 @@ func (tc *TumblrClient) FetchMessages(ctx context.Context, params bridgev2.Fetch
 	}
 	if params.Portal.UserBlocked {
 		if params.Task != nil && params.Task.FromQueue {
+			tc.backfillRearmPending.Store(true)
 			return &bridgev2.FetchMessagesResponse{Pending: true}, nil
 		}
 		return nil, fmt.Errorf("cannot backfill messages while this Tumblr blog is blocked")
@@ -259,12 +260,16 @@ func (tc *TumblrClient) rearmPortalBackfillTask(ctx context.Context, portalKey n
 		tc.userLogin == nil || tc.userLogin.UserLogin == nil {
 		return
 	}
-	if tc.rearmSingleBackfillTask(ctx, portalKey, time.Now()) {
+	rearmed, ok := tc.rearmSingleBackfillTask(ctx, portalKey, time.Now())
+	if rearmed {
 		tc.connector.Bridge.WakeupBackfillQueue()
+	}
+	if !ok {
+		tc.backfillRearmPending.Store(true)
 	}
 }
 
-func (tc *TumblrClient) rearmSingleBackfillTask(ctx context.Context, portalKey networkid.PortalKey, now time.Time) bool {
+func (tc *TumblrClient) rearmSingleBackfillTask(ctx context.Context, portalKey networkid.PortalKey, now time.Time) (bool, bool) {
 	task, err := tc.connector.Bridge.DB.BackfillTask.GetNextForPortal(ctx, portalKey, false)
 	if err != nil {
 		if ctx.Err() == nil {
@@ -272,10 +277,10 @@ func (tc *TumblrClient) rearmSingleBackfillTask(ctx context.Context, portalKey n
 				log.Warn().Err(err).Object("portal_key", portalKey).Msg("Failed to check Tumblr backfill task on reconnect")
 			}
 		}
-		return false
+		return false, false
 	}
 	if task == nil || task.UserLoginID != tc.userLogin.ID || task.QueueDone {
-		return false
+		return false, true
 	}
 	switch {
 	case task.NextDispatchMinTS.Equal(database.BackfillNextDispatchNever):
@@ -285,9 +290,9 @@ func (tc *TumblrClient) rearmSingleBackfillTask(ctx context.Context, portalKey n
 					log.Warn().Err(err).Object("portal_key", portalKey).Msg("Failed to resume paused Tumblr backfill task")
 				}
 			}
-			return false
+			return false, false
 		}
-		return true
+		return true, true
 	case task.NextDispatchMinTS.After(now.Add(database.UnfinishedBackfillBackoff)):
 		task.NextDispatchMinTS = now
 		if err := tc.connector.Bridge.DB.BackfillTask.Update(ctx, task); err != nil {
@@ -296,24 +301,27 @@ func (tc *TumblrClient) rearmSingleBackfillTask(ctx context.Context, portalKey n
 					log.Warn().Err(err).Object("portal_key", portalKey).Msg("Failed to resume deferred Tumblr backfill task")
 				}
 			}
-			return false
+			return false, false
 		}
-		return true
+		return true, true
 	default:
-		return false
+		return false, true
 	}
 }
 
-func (tc *TumblrClient) rearmPausedBackfillTasks(ctx context.Context, generation *connectionGeneration) {
+func (tc *TumblrClient) rearmPausedBackfillTasks(ctx context.Context, generation *connectionGeneration) bool {
 	if !tc.beginOwnedOperation() {
-		return
+		return true
 	}
 	defer tc.endOwnedOperation()
 	if tc == nil || tc.connector == nil || tc.connector.Bridge == nil || tc.connector.Bridge.Config == nil ||
 		!tc.connector.Bridge.Config.Backfill.Enabled || !tc.connector.Bridge.Config.Backfill.Queue.Enabled ||
 		tc.connector.Bridge.DB == nil || tc.connector.Bridge.DB.UserPortal == nil || tc.connector.Bridge.DB.BackfillTask == nil ||
-		tc.userLogin == nil || tc.userLogin.UserLogin == nil || !tc.isCurrentGeneration(generation) {
-		return
+		tc.userLogin == nil || tc.userLogin.UserLogin == nil {
+		return true
+	}
+	if !tc.isCurrentGeneration(generation) {
+		return false
 	}
 	userPortals, err := tc.connector.Bridge.DB.UserPortal.GetAllForLogin(ctx, tc.userLogin.UserLogin)
 	if err != nil {
@@ -322,22 +330,38 @@ func (tc *TumblrClient) rearmPausedBackfillTasks(ctx context.Context, generation
 				log.Warn().Err(err).Msg("Failed to load Tumblr portals to resume paused backfill tasks")
 			}
 		}
-		return
+		return false
 	}
 	now := time.Now()
 	rearmed := false
+	completed := true
 	for _, up := range userPortals {
 		if ctx.Err() != nil || !tc.isCurrentGeneration(generation) {
-			return
+			return false
 		}
-		if portal, portalErr := tc.connector.Bridge.GetExistingPortalByKey(ctx, up.Portal); portalErr == nil && portal != nil && portal.UserBlocked {
+		portal, portalErr := tc.connector.Bridge.GetExistingPortalByKey(ctx, up.Portal)
+		if portalErr != nil {
+			if ctx.Err() == nil {
+				if log := tc.log(); log != nil {
+					log.Warn().Err(portalErr).Object("portal_key", up.Portal).Msg("Failed to load Tumblr portal before resuming backfill task")
+				}
+			}
+			completed = false
 			continue
 		}
-		if tc.rearmSingleBackfillTask(ctx, up.Portal, now) {
+		if portal != nil && portal.UserBlocked {
+			continue
+		}
+		taskRearmed, ok := tc.rearmSingleBackfillTask(ctx, up.Portal, now)
+		if taskRearmed {
 			rearmed = true
+		}
+		if !ok {
+			completed = false
 		}
 	}
 	if rearmed && tc.isCurrentGeneration(generation) {
 		tc.connector.Bridge.WakeupBackfillQueue()
 	}
+	return completed
 }

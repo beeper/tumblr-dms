@@ -669,6 +669,9 @@ func (tc *TumblrClient) ensureConversationPortalForSync(
 		}
 		if !portal.UserBlocked {
 			tc.rearmPortalBackfillTask(mutationCtx, portalKey)
+			if wasBlocked {
+				tc.backfillRearmPending.Store(true)
+			}
 		}
 		return tc.confirmTumblrPortalExists(mutationCtx, portalKey)
 	})

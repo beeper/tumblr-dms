@@ -184,6 +184,7 @@ func (tc *TumblrClient) queueDMBlockResync(
 			} else if !blocked && current.UserBlocked {
 				info.ExtraUpdates = func(updateCtx context.Context, portal *bridgev2.Portal) bool {
 					tc.rearmPortalBackfillTask(updateCtx, portal.PortalKey)
+					tc.backfillRearmPending.Store(true)
 					return false
 				}
 			}

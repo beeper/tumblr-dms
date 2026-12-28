@@ -244,8 +244,9 @@ func (tc *TumblrClient) setRemoteForbidden(generation *connectionGeneration, err
 	tc.sendLiveConnectionState(generation)
 	if !forbidden {
 		tc.wakeInboundSync()
-		tc.backfillRearmPending.Store(false)
-		tc.rearmPausedBackfillTasks(generation.ctx, generation)
+		if !tc.rearmPausedBackfillTasks(generation.ctx, generation) && tc.isCurrentGeneration(generation) {
+			tc.backfillRearmPending.Store(true)
+		}
 	}
 }
 
@@ -435,7 +436,6 @@ func (tc *TumblrClient) Connect(_ context.Context) {
 	}
 	tc.pushRegistrationDown.Store(nil)
 	tc.remoteForbidden.Store(false)
-	tc.backfillRearmPending.Store(false)
 	tc.remoteUnavailable.Store(false)
 	tc.sendBridgeState(status.BridgeState{StateEvent: status.StateConnecting})
 	go tc.runConnectionGeneration(generation)
@@ -459,6 +459,7 @@ func (tc *TumblrClient) runConnectionGeneration(generation *connectionGeneration
 		return
 	}
 	var userInfo *tumblr.UserInfoResponse
+	hadLoggedOutRetry := false
 	for attempt := 0; ; attempt++ {
 		var unexpectedCode status.BridgeStateErrorCode = "tumblr-bootstrap-failed"
 		err = client.BootstrapIfNeeded(ctx)
@@ -484,6 +485,7 @@ func (tc *TumblrClient) runConnectionGeneration(generation *connectionGeneration
 			return
 		}
 		if state.StateEvent == status.StateBadCredentials {
+			hadLoggedOutRetry = true
 			tc.setGenerationLoggedIn(generation, false)
 		}
 		if tc.isCurrentGeneration(generation) {
@@ -532,11 +534,13 @@ func (tc *TumblrClient) runConnectionGeneration(generation *connectionGeneration
 			log.Warn().Err(err).Msg("Failed to save refreshed Tumblr account")
 		}
 	}
-	tc.backfillRearmPending.Store(false)
 	tc.ensureInboundSyncStarted(generation)
 	tc.startPushSupervisor(generation)
 	tc.startOutboundSync(generation)
-	tc.rearmPausedBackfillTasks(ctx, generation)
+	rearmedAll := tc.rearmPausedBackfillTasks(ctx, generation)
+	if (hadLoggedOutRetry || !rearmedAll) && tc.isCurrentGeneration(generation) {
+		tc.backfillRearmPending.Store(true)
+	}
 }
 
 func (tc *TumblrClient) applySelectedBlog(client *tumblr.Client, userInfo *tumblr.UserInfoResponse, blog *tumblr.Blog) error {
