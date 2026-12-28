@@ -459,6 +459,9 @@ func (tc *TumblrClient) runConnectionGeneration(generation *connectionGeneration
 			tc.failGeneration(generation, state)
 			return
 		}
+		if state.StateEvent == status.StateBadCredentials && tc.isCurrentGeneration(generation) {
+			tc.setLoggedIn(false)
+		}
 		delay := tumblrConnectRetryDelay(attempt)
 		if log := tc.log(); log != nil {
 			withTumblrErrorBody(log.Warn().Err(err).Str("state_error", string(state.Error)).Dur("retry_in", delay), err).
@@ -492,6 +495,7 @@ func (tc *TumblrClient) runConnectionGeneration(generation *connectionGeneration
 		tc.failGeneration(generation, tumblrBadCredentialsStateWithCode("tumblr-invalid-login-metadata", metadataErr))
 		return
 	}
+	tc.setLoggedIn(true)
 	tc.updateOwnGhost(ctx)
 	if err := tc.saveOwnedUserLogin(ctx); err != nil {
 		if log := tc.log(); log != nil {
