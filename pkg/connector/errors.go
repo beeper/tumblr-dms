@@ -100,15 +100,15 @@ func (tc *TumblrClient) tumblrMatrixErrorStatus(err error, fallback string) brid
 		return wrapped.WithMessage(fallback)
 	}
 	switch {
-	case apiErr.StatusCode == http.StatusForbidden && tc.remoteForbidden.Load():
-		return rejected.
-			WithErrorReason(event.MessageStatusNetworkError).
-			WithMessage("Tumblr is refusing requests from this account right now, try again later")
 	case tumblr.NeedsEmailVerification(err):
 		return rejected.
 			WithErrorReason(event.MessageStatusNoPermission).
 			WithStatus(event.MessageStatusFail).
 			WithMessage("verify your email address on Tumblr, then try again")
+	case apiErr.StatusCode == http.StatusForbidden && tc.remoteForbidden.Load():
+		return rejected.
+			WithErrorReason(event.MessageStatusNetworkError).
+			WithMessage("Tumblr is refusing requests from this account right now, try again later")
 	case apiErr.StatusCode == http.StatusForbidden:
 		return rejected.
 			WithErrorReason(event.MessageStatusNoPermission).

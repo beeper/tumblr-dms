@@ -158,12 +158,13 @@ func (tc *TumblrClient) failConnect(state status.BridgeState) {
 	if tc == nil || !tc.isActiveClient() {
 		return
 	}
+	tc.stateLock.Lock()
 	tc.generationLock.Lock()
-	generation := tc.generation
+	isCurrent := tc.cancelCurrentGenerationLocked(tc.generation, state)
+	clearedWithoutGeneration := !isCurrent && state.StateEvent == status.StateBadCredentials && tc.loggedIn.Swap(false)
 	tc.generationLock.Unlock()
-	if tc.isCurrentGeneration(generation) {
-		tc.failGeneration(generation, state)
-	} else if tc.loggedIn.Swap(false) {
+	tc.stateLock.Unlock()
+	if isCurrent || clearedWithoutGeneration {
 		tc.sendBridgeState(state)
 	}
 }
@@ -172,6 +173,21 @@ func (tc *TumblrClient) setLoggedIn(loggedIn bool) {
 	tc.stateLock.Lock()
 	defer tc.stateLock.Unlock()
 	tc.loggedIn.Store(loggedIn)
+}
+
+func (tc *TumblrClient) setGenerationLoggedIn(generation *connectionGeneration, loggedIn bool) bool {
+	if tc == nil || generation == nil || !tc.isActiveClient() {
+		return false
+	}
+	tc.stateLock.Lock()
+	tc.generationLock.Lock()
+	isCurrent := tc.generation == generation && generation.ctx.Err() == nil
+	if isCurrent {
+		tc.loggedIn.Store(loggedIn)
+	}
+	tc.generationLock.Unlock()
+	tc.stateLock.Unlock()
+	return isCurrent
 }
 
 func (tc *TumblrClient) handleRemoteError(err error) error {
@@ -223,6 +239,9 @@ func (tc *TumblrClient) setRemoteForbidden(generation *connectionGeneration, err
 		}
 	}
 	tc.sendLiveConnectionState(generation)
+	if !forbidden {
+		tc.rearmPausedBackfillTasks(generation.ctx, generation)
+	}
 }
 
 func (tc *TumblrClient) setRemoteUnavailable(generation *connectionGeneration, err error) {
@@ -404,16 +423,15 @@ func (tc *TumblrClient) Connect(_ context.Context) {
 	}
 	defer tc.endOwnedOperation()
 	generation := tc.replaceConnectionGeneration()
-	if !tc.isCurrentGeneration(generation) {
+	tc.pushRegistrationDown.Store(nil)
+	tc.remoteForbidden.Store(false)
+	tc.remoteUnavailable.Store(false)
+	if !tc.setGenerationLoggedIn(generation, true) {
 		generation.cancel()
 		generation.wg.Done()
 		return
 	}
-	tc.setLoggedIn(true)
 	tc.sendBridgeState(status.BridgeState{StateEvent: status.StateConnecting})
-	tc.pushRegistrationDown.Store(nil)
-	tc.remoteForbidden.Store(false)
-	tc.remoteUnavailable.Store(false)
 	go tc.runConnectionGeneration(generation)
 }
 
@@ -459,6 +477,12 @@ func (tc *TumblrClient) runConnectionGeneration(generation *connectionGeneration
 			tc.failGeneration(generation, state)
 			return
 		}
+		if state.StateEvent == status.StateBadCredentials {
+			tc.setGenerationLoggedIn(generation, false)
+		}
+		if tc.isCurrentGeneration(generation) {
+			tc.remoteForbidden.Store(state.Error == "tumblr-requests-forbidden")
+		}
 		delay := tumblrConnectRetryDelay(attempt)
 		if log := tc.log(); log != nil {
 			withTumblrErrorBody(log.Warn().Err(err).Str("state_error", string(state.Error)).Dur("retry_in", delay), err).
@@ -492,6 +516,10 @@ func (tc *TumblrClient) runConnectionGeneration(generation *connectionGeneration
 		tc.failGeneration(generation, tumblrBadCredentialsStateWithCode("tumblr-invalid-login-metadata", metadataErr))
 		return
 	}
+	if !tc.setGenerationLoggedIn(generation, true) {
+		return
+	}
+	tc.remoteForbidden.Store(false)
 	tc.updateOwnGhost(ctx)
 	if err := tc.saveOwnedUserLogin(ctx); err != nil {
 		if log := tc.log(); log != nil {
@@ -501,6 +529,7 @@ func (tc *TumblrClient) runConnectionGeneration(generation *connectionGeneration
 	tc.ensureInboundSyncStarted(generation)
 	tc.startPushSupervisor(generation)
 	tc.startOutboundSync(generation)
+	tc.rearmPausedBackfillTasks(ctx, generation)
 }
 
 func (tc *TumblrClient) applySelectedBlog(client *tumblr.Client, userInfo *tumblr.UserInfoResponse, blog *tumblr.Blog) error {
