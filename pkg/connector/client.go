@@ -174,6 +174,16 @@ func (tc *TumblrClient) setLoggedIn(loggedIn bool) {
 	tc.loggedIn.Store(loggedIn)
 }
 
+func (tc *TumblrClient) setGenerationLoggedIn(generation *connectionGeneration, loggedIn bool) bool {
+	tc.stateLock.Lock()
+	defer tc.stateLock.Unlock()
+	if !tc.isCurrentGeneration(generation) {
+		return false
+	}
+	tc.loggedIn.Store(loggedIn)
+	return true
+}
+
 func (tc *TumblrClient) handleRemoteError(err error) error {
 	if tumblr.IsAuthError(err) {
 		if log := tc.log(); log != nil {
@@ -459,8 +469,8 @@ func (tc *TumblrClient) runConnectionGeneration(generation *connectionGeneration
 			tc.failGeneration(generation, state)
 			return
 		}
-		if state.StateEvent == status.StateBadCredentials && tc.isCurrentGeneration(generation) {
-			tc.setLoggedIn(false)
+		if state.StateEvent == status.StateBadCredentials {
+			tc.setGenerationLoggedIn(generation, false)
 		}
 		delay := tumblrConnectRetryDelay(attempt)
 		if log := tc.log(); log != nil {
@@ -495,7 +505,9 @@ func (tc *TumblrClient) runConnectionGeneration(generation *connectionGeneration
 		tc.failGeneration(generation, tumblrBadCredentialsStateWithCode("tumblr-invalid-login-metadata", metadataErr))
 		return
 	}
-	tc.setLoggedIn(true)
+	if !tc.setGenerationLoggedIn(generation, true) {
+		return
+	}
 	tc.updateOwnGhost(ctx)
 	if err := tc.saveOwnedUserLogin(ctx); err != nil {
 		if log := tc.log(); log != nil {

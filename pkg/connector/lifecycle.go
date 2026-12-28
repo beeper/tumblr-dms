@@ -181,10 +181,10 @@ func (tc *TumblrClient) failGeneration(generation *connectionGeneration, state s
 	if !isCurrent {
 		return
 	}
+	generation.cancel()
 	if state.StateEvent == status.StateBadCredentials {
 		tc.setLoggedIn(false)
 	}
-	generation.cancel()
 	tc.sendBridgeState(state)
 }
 
