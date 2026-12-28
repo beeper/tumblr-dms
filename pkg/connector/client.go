@@ -67,10 +67,11 @@ type TumblrClient struct {
 	outboundWake         chan struct{}
 	outboundPending      map[networkid.TransactionID]*outboundPendingRegistration
 
-	connectionStateLock sync.Mutex
-	remoteForbidden     atomic.Bool
-	rateLimitedUntil    atomic.Int64
-	remoteUnavailable   atomic.Bool
+	connectionStateLock  sync.Mutex
+	remoteForbidden      atomic.Bool
+	backfillRearmPending atomic.Bool
+	rateLimitedUntil     atomic.Int64
+	remoteUnavailable    atomic.Bool
 
 	syncLock sync.Mutex
 	seenLock sync.Mutex
@@ -241,6 +242,7 @@ func (tc *TumblrClient) setRemoteForbidden(generation *connectionGeneration, err
 	tc.sendLiveConnectionState(generation)
 	if !forbidden {
 		tc.rearmPausedBackfillTasks(generation.ctx, generation)
+		tc.backfillRearmPending.Store(true)
 	}
 }
 
@@ -425,6 +427,7 @@ func (tc *TumblrClient) Connect(_ context.Context) {
 	generation := tc.replaceConnectionGeneration()
 	tc.pushRegistrationDown.Store(nil)
 	tc.remoteForbidden.Store(false)
+	tc.backfillRearmPending.Store(false)
 	tc.remoteUnavailable.Store(false)
 	if !tc.setGenerationLoggedIn(generation, true) {
 		generation.cancel()
@@ -453,6 +456,7 @@ func (tc *TumblrClient) runConnectionGeneration(generation *connectionGeneration
 		return
 	}
 	var userInfo *tumblr.UserInfoResponse
+	hadBlockedRetry := false
 	for attempt := 0; ; attempt++ {
 		var unexpectedCode status.BridgeStateErrorCode = "tumblr-bootstrap-failed"
 		err = client.BootstrapIfNeeded(ctx)
@@ -478,10 +482,15 @@ func (tc *TumblrClient) runConnectionGeneration(generation *connectionGeneration
 			return
 		}
 		if state.StateEvent == status.StateBadCredentials {
+			hadBlockedRetry = true
 			tc.setGenerationLoggedIn(generation, false)
 		}
 		if tc.isCurrentGeneration(generation) {
-			tc.remoteForbidden.Store(state.Error == "tumblr-requests-forbidden")
+			isForbidden := state.Error == "tumblr-requests-forbidden"
+			if isForbidden {
+				hadBlockedRetry = true
+			}
+			tc.remoteForbidden.Store(isForbidden)
 		}
 		delay := tumblrConnectRetryDelay(attempt)
 		if log := tc.log(); log != nil {
@@ -525,6 +534,9 @@ func (tc *TumblrClient) runConnectionGeneration(generation *connectionGeneration
 		if log := tc.log(); log != nil {
 			log.Warn().Err(err).Msg("Failed to save refreshed Tumblr account")
 		}
+	}
+	if hadBlockedRetry {
+		tc.backfillRearmPending.Store(true)
 	}
 	tc.ensureInboundSyncStarted(generation)
 	tc.startPushSupervisor(generation)

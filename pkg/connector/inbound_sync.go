@@ -177,6 +177,9 @@ func (tc *TumblrClient) inboundSyncLoop(generation *connectionGeneration, wake <
 			} else {
 				headProbeFailures = 0
 				tc.setRemoteUnavailable(generation, nil)
+				if !tc.remoteForbidden.Load() && tc.backfillRearmPending.CompareAndSwap(true, false) {
+					tc.rearmPausedBackfillTasks(ctx, generation)
+				}
 				tc.setRemoteForbidden(generation, nil)
 				if changed {
 					headProbeHotUntil = now.Add(tumblrConversationHeadProbeHotWindow)
