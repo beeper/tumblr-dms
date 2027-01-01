@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/rs/zerolog"
+	"go.mau.fi/util/shape"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
@@ -697,7 +698,10 @@ func (tc *TumblrClient) queueConversationMessageChain(
 			outboundTransactions[message.ID],
 		)
 		if evt == nil {
-			return fmt.Errorf("tumblr message has an invalid ID")
+			return &tumblr.ResponseShapeError{
+				Message:       "tumblr message has an invalid ID",
+				ResponseShape: shape.JSON(message.Raw, 4),
+			}
 		}
 		if err := remoteEventQueueError(tc.queueRemoteEvent(evt), "tumblr message"); err != nil {
 			return err
@@ -778,6 +782,13 @@ func (tc *TumblrClient) missingConversationMessages(ctx context.Context, portalK
 	missing := make([]tumblr.Message, 0)
 	for _, message := range sortedMessages(conversation.Messages.Data) {
 		if !validRemoteID(message.ID) {
+			if log := tc.log(); log != nil {
+				if evt := log.Warn(); evt.Enabled() {
+					evt.Str("message_type", logMessageType(message.Type)).
+						Strs("payload_shape", shape.JSON(message.Raw, 4)).
+						Msg("Skipping Tumblr message without a valid ID")
+				}
+			}
 			continue
 		}
 		existing, err := tc.connector.Bridge.DB.Message.GetFirstPartByID(ctx, portalKey.Receiver, tumblrid.MakeMessageID(message.ID))
@@ -948,7 +959,50 @@ func (tc *TumblrClient) messageEventFromMessageWithTransaction(
 }
 
 func (tc *TumblrClient) convertTumblrMessage(message tumblr.Message) *bridgev2.ConvertedMessage {
-	return msgconv.ConvertTumblrMessage(message)
+	converted := msgconv.ConvertTumblrMessage(message)
+	tc.logUnsupportedTumblrMessage(message)
+	return converted
+}
+
+func (tc *TumblrClient) logUnsupportedTumblrMessage(message tumblr.Message) {
+	log := tc.log()
+	if log == nil {
+		return
+	}
+	switch message.Type {
+	case "", tumblr.MessageTypeText:
+		if message.Content == nil || strings.TrimSpace(message.Content.Text) == "" {
+			if evt := log.Warn(); evt.Enabled() {
+				evt.Str("message_id_hash", logIdentifierHash(message.ID)).
+					Str("message_type", logMessageType(message.Type)).
+					Strs("payload_shape", shape.JSON(message.Raw, 4)).
+					Msg("Unsupported empty Tumblr message")
+			}
+		}
+	case tumblr.MessageTypePostRef:
+		if message.Post == nil {
+			if evt := log.Warn(); evt.Enabled() {
+				evt.Str("message_id_hash", logIdentifierHash(message.ID)).
+					Str("message_type", logMessageType(message.Type)).
+					Strs("payload_shape", shape.JSON(message.Raw, 4)).
+					Msg("Tumblr post reference message is missing post metadata")
+			}
+		}
+	case tumblr.MessageTypeImage, tumblr.MessageTypeSticker:
+		if evt := log.Warn(); evt.Enabled() {
+			evt.Str("message_id_hash", logIdentifierHash(message.ID)).
+				Str("message_type", logMessageType(message.Type)).
+				Strs("payload_shape", shape.JSON(message.Raw, 4)).
+				Msg("Tumblr media message has no images")
+		}
+	default:
+		if evt := log.Warn(); evt.Enabled() {
+			evt.Str("message_id_hash", logIdentifierHash(message.ID)).
+				Str("message_type", logMessageType(message.Type)).
+				Strs("payload_shape", shape.JSON(message.Raw, 4)).
+				Msg("Unsupported Tumblr message type")
+		}
+	}
 }
 
 func (tc *TumblrClient) chatInfoFromConversation(conversation tumblr.Conversation, canBackfill bool) *bridgev2.ChatInfo {
@@ -1245,10 +1299,26 @@ func (tc *TumblrClient) loginEventSender() bridgev2.EventSender {
 
 func (tc *TumblrClient) senderFromMessage(message tumblr.Message) bridgev2.EventSender {
 	if message.Participant == nil {
+		if log := tc.log(); log != nil {
+			if evt := log.Warn(); evt.Enabled() {
+				evt.Str("message_id_hash", logIdentifierHash(message.ID)).
+					Str("message_type", logMessageType(message.Type)).
+					Strs("payload_shape", shape.JSON(message.Raw, 4)).
+					Msg("Tumblr message is missing a valid sender")
+			}
+		}
 		return bridgev2.EventSender{Sender: unknownTumblrUserID}
 	}
 	senderID := tumblrBlogUserID(*message.Participant)
 	if senderID == "" {
+		if log := tc.log(); log != nil {
+			if evt := log.Warn(); evt.Enabled() {
+				evt.Str("message_id_hash", logIdentifierHash(message.ID)).
+					Str("message_type", logMessageType(message.Type)).
+					Strs("payload_shape", shape.JSON(message.Raw, 4)).
+					Msg("Tumblr message is missing a valid sender")
+			}
+		}
 		return bridgev2.EventSender{Sender: unknownTumblrUserID}
 	}
 	meta, err := tc.validatedLoginMetadata()

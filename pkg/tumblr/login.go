@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+
+	"go.mau.fi/util/shape"
 )
 
 const defaultLoginAPIVersion = "redpop/3/0//redpop/"
@@ -35,10 +37,13 @@ func (c *Client) PrepareLogin(ctx context.Context) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		errBody, errShape := readBootstrapError(resp.Body)
 		return &BootstrapError{
-			StatusCode: resp.StatusCode,
-			Message:    fmt.Sprintf("failed to load Tumblr login page: HTTP %d", resp.StatusCode),
-			Body:       readBootstrapErrorBody(resp.Body),
+			StatusCode:      resp.StatusCode,
+			Message:         fmt.Sprintf("failed to load Tumblr login page: HTTP %d", resp.StatusCode),
+			Body:            errBody,
+			ResponseShape:   errShape,
+			ResponseHeaders: shape.Keys(resp.Header),
 		}
 	}
 	body, err := readLimitedBody(resp.Body, maxBootstrapPageBytes, "Tumblr login page")
@@ -46,6 +51,10 @@ func (c *Client) PrepareLogin(ctx context.Context) error {
 		return err
 	}
 	if err = c.bootstrapFromHTML(string(body)); err != nil {
+		var bootstrapErr *BootstrapError
+		if errors.As(err, &bootstrapErr) && len(bootstrapErr.ResponseHeaders) == 0 {
+			bootstrapErr.ResponseHeaders = shape.Keys(resp.Header)
+		}
 		return err
 	}
 	c.mu.Lock()

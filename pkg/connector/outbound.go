@@ -624,7 +624,7 @@ func (tc *TumblrClient) processNextDueOutboundSend(ctx context.Context) (*tumblr
 	}
 	if syncErr != nil {
 		if log := tc.log(); log != nil {
-			log.Warn().Err(syncErr).Msg("Could not reconcile a pending Tumblr outbound message")
+			withTumblrErrorBody(log.Warn().Err(syncErr), syncErr).Msg("Could not reconcile a pending Tumblr outbound message")
 		}
 	}
 	return send, tc.finishDueOutboundSend(lockCtx, send.TransactionID, syncErr)

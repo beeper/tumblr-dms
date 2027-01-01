@@ -131,7 +131,13 @@ func (tc *TumblrClient) resyncDMBlock(portal *bridgev2.Portal) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
 		blocked, ok, err := refresh(ctx)
-		if err != nil || !ok {
+		if err != nil {
+			if ctx.Err() == nil {
+				logTumblrDriftError(tc.log(), err, "Failed to refresh Tumblr block list")
+			}
+			return
+		}
+		if !ok {
 			return
 		}
 		tc.queueDMBlockResync(portalKey, owner, peer, roomID, revision, blocked)

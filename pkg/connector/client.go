@@ -236,7 +236,7 @@ func (tc *TumblrClient) setRemoteForbidden(generation *connectionGeneration, err
 			if errors.As(err, &apiErr) {
 				evt = evt.Str("response_body", apiErr.Body)
 			}
-			evt.Msg("Tumblr is refusing requests for this account")
+			withTumblrErrorShape(evt, err).Msg("Tumblr is refusing requests for this account")
 		} else {
 			log.Info().Msg("Tumblr is accepting requests for this account again")
 		}
@@ -784,7 +784,9 @@ func (tc *TumblrClient) GetChatInfo(ctx context.Context, portal *bridgev2.Portal
 		}
 		resp, remoteErr := client.GetConversation(ctx, meta.SelectedBlogName, conversationID, 1)
 		if remoteErr != nil {
-			return nil, tc.handleRemoteError(remoteErr)
+			remoteErr = tc.handleRemoteError(remoteErr)
+			logTumblrDriftError(tc.log(), remoteErr, "Failed to fetch Tumblr conversation info")
+			return nil, remoteErr
 		}
 		if resp != nil && resp.Conversation != nil {
 			nextBefore, _ := resp.NextBefore()
@@ -1366,7 +1368,7 @@ func (tc *TumblrClient) keepOutboundPendingAfterSubmit(
 		time.Now().Add(outboundUnconfirmedTimeout),
 	)
 	if log := tc.log(); log != nil {
-		log.Warn().Err(errors.Join(cause, markErr)).Msg("Tumblr message outcome needs durable local reconciliation")
+		withTumblrErrorBody(log.Warn().Err(errors.Join(cause, markErr)), cause).Msg("Tumblr message outcome needs durable local reconciliation")
 	}
 	return &bridgev2.MatrixMessageResponse{DB: dbMessage, Pending: true}, nil
 }

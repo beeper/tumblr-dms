@@ -287,6 +287,7 @@ func (tc *TumblrClient) probeChangedConversationHeads(ctx context.Context, obser
 	if err != nil {
 		return 0, false, tc.handleRemoteError(err)
 	}
+	tc.logUnknownConversationListShape(resp)
 
 	latestModifiedTS := int64(0)
 	queued := false
@@ -567,6 +568,7 @@ func (tc *TumblrClient) reconcileConversationHead(ctx context.Context) error {
 		if fetchErr != nil {
 			return tc.handleRemoteError(fetchErr)
 		}
+		tc.logUnknownConversationListShape(resp)
 		pageStrictlyOlderThanWatermark := previousWatermark > 0 && len(resp.Conversations) > 0
 		for _, conversation := range resp.Conversations {
 			if conversation.LastModifiedTimestamp <= 0 || conversation.LastModifiedTimestamp >= previousWatermark {
@@ -639,6 +641,7 @@ func (tc *TumblrClient) reconcileConversationDeletions(ctx context.Context) erro
 		if resp == nil {
 			return fmt.Errorf("tumblr conversation list response is missing")
 		}
+		tc.logUnknownConversationListShape(resp)
 		for _, conversation := range resp.Conversations {
 			if validRemoteID(conversation.ID) {
 				remoteConversationIDs[conversation.ID] = struct{}{}
@@ -762,6 +765,17 @@ func classifyConversationJobError(err error) tumblrdb.JobErrorCode {
 		}
 	}
 	return tumblrdb.JobErrorUnknown
+}
+
+func (tc *TumblrClient) logUnknownConversationListShape(resp *tumblr.ConversationListResponse) {
+	if resp == nil || len(resp.UnknownShape) == 0 {
+		return
+	}
+	if log := tc.log(); log != nil {
+		log.Warn().
+			Strs("response_shape", resp.UnknownShape).
+			Msg("Tumblr conversation list response had an unrecognized shape")
+	}
 }
 
 func (tc *TumblrClient) rateLimitRemaining() time.Duration {

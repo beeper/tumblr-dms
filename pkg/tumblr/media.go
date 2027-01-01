@@ -22,6 +22,7 @@ import (
 	"time"
 	"unicode"
 
+	"go.mau.fi/util/shape"
 	_ "golang.org/x/image/webp"
 )
 
@@ -46,9 +47,12 @@ const (
 // MediaDownloadError classifies failures so callers can retry temporary source
 // failures without repeatedly retrying media that Tumblr can never serve.
 type MediaDownloadError struct {
-	Failure    MediaDownloadFailure
-	StatusCode int
-	message    string
+	Failure         MediaDownloadFailure
+	StatusCode      int
+	URLShape        string
+	ResponseShape   []string
+	ResponseHeaders []string
+	message         string
 }
 
 func (e *MediaDownloadError) Error() string {
@@ -425,7 +429,7 @@ func isAnimatedWebP(data []byte) bool {
 func (c *Client) HeadImage(ctx context.Context, rawURL string) (string, int64, error) {
 	downloadURL, err := normalizeDownloadURL(rawURL)
 	if err != nil {
-		return "", 0, err
+		return "", 0, attachDownloadURLShape(err, rawURL)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodHead, downloadURL, nil)
 	if err != nil {
@@ -439,7 +443,12 @@ func (c *Client) HeadImage(ctx context.Context, rawURL string) (string, int64, e
 	defer resp.Body.Close()
 	mimeType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	if resp.StatusCode != http.StatusOK || err != nil || CanonicalImageExtension(mimeType) == "" {
-		return "", 0, fmt.Errorf("image HEAD did not return a supported content type")
+		return "", 0, &MediaDownloadError{
+			Failure:         MediaDownloadPermanent,
+			StatusCode:      resp.StatusCode,
+			ResponseHeaders: shape.Keys(resp.Header),
+			message:         "image HEAD did not return a supported content type",
+		}
 	}
 	return mimeType, resp.ContentLength, nil
 }
@@ -453,7 +462,7 @@ func (c *Client) DownloadImage(ctx context.Context, rawURL string, maxBytes int6
 	}
 	downloadURL, err := normalizeDownloadURL(rawURL)
 	if err != nil {
-		return DownloadedImage{}, err
+		return DownloadedImage{}, attachDownloadURLShape(err, rawURL)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, nil)
 	if err != nil {
@@ -482,9 +491,10 @@ func (c *Client) DownloadImage(ctx context.Context, rawURL string, maxBytes int6
 			failure = MediaDownloadPermanent
 		}
 		return DownloadedImage{}, &MediaDownloadError{
-			Failure:    failure,
-			StatusCode: resp.StatusCode,
-			message:    fmt.Sprintf("download failed with HTTP %d", resp.StatusCode),
+			Failure:         failure,
+			StatusCode:      resp.StatusCode,
+			ResponseHeaders: shape.Keys(resp.Header),
+			message:         fmt.Sprintf("download failed with HTTP %d", resp.StatusCode),
 		}
 	}
 	if resp.ContentLength > maxBytes {
@@ -502,6 +512,11 @@ func (c *Client) DownloadImage(ctx context.Context, rawURL string, maxBytes int6
 	}
 	mimeType, err := SniffImageMIME(body)
 	if err != nil {
+		var downloadErr *MediaDownloadError
+		if errors.As(err, &downloadErr) {
+			downloadErr.ResponseHeaders = shape.Keys(resp.Header)
+			downloadErr.ResponseShape = jsonBodyShape(body, 3)
+		}
 		return DownloadedImage{}, err
 	}
 	sourceDigest := tumblrSourceDigestFromETag(resp.Header, resp.Request)
@@ -574,7 +589,7 @@ func (c *Client) downloadHTTPClient() *http.Client {
 		}
 		normalized, err := normalizeDownloadURL(req.URL.String())
 		if err != nil {
-			return err
+			return attachDownloadURLShape(err, req.URL.String())
 		}
 		req.URL, err = url.Parse(normalized)
 		if err != nil {
@@ -591,6 +606,45 @@ func setAnonymousImageHeaders(req *http.Request, userAgent string) {
 	req.Header = make(http.Header, 2)
 	req.Header.Set("User-Agent", userAgent)
 	req.Header.Set("Accept", imageAcceptHeader)
+}
+
+func attachDownloadURLShape(err error, rawURL string) error {
+	var downloadErr *MediaDownloadError
+	if errors.As(err, &downloadErr) && downloadErr.URLShape == "" {
+		downloadErr.URLShape = sanitizeURLShape(rawURL)
+	}
+	return err
+}
+
+func sanitizeURLShape(rawURL string) string {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return ""
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Opaque != "" {
+		return shape.URL(trimmed)
+	}
+	host := parsed.Host
+	hostname := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
+	if strings.HasSuffix(hostname, ".tumblr.com") && !isTrustedTumblrMediaHost(hostname) &&
+		hostname != "www.tumblr.com" && hostname != "api.tumblr.com" && hostname != "assets.tumblr.com" {
+		host = "0.tumblr.com"
+		if port := parsed.Port(); port != "" {
+			host += ":" + port
+		}
+	}
+	sanitized := url.URL{
+		Scheme:   parsed.Scheme,
+		User:     parsed.User,
+		Host:     host,
+		RawQuery: parsed.RawQuery,
+		Fragment: parsed.Fragment,
+	}
+	if sanitized.Scheme == "" && sanitized.Host == "" && parsed.Path != "" {
+		sanitized.Path = "/"
+	}
+	return shape.URL(sanitized.String())
 }
 
 func normalizeDownloadURL(rawURL string) (string, error) {

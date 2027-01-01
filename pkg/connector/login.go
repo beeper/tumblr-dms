@@ -952,24 +952,35 @@ func (tl *TumblrLogin) logPasswordLoginRejection(err error, blackboxSessionID st
 	if tl == nil || tl.User == nil || err == nil {
 		return
 	}
-	event := tl.User.Log.Debug().
+	event := tl.User.Log.Debug()
+	if !event.Enabled() {
+		return
+	}
+	event = event.
 		Str("identifier_kind", "email").
 		Bool("blackbox_present", strings.TrimSpace(blackboxSessionID) != "")
 	var apiErr *tumblr.Error
 	if errors.As(err, &apiErr) {
-		event.Int("status_code", apiErr.StatusCode).
+		event = event.Int("status_code", apiErr.StatusCode).
 			Bool("captcha_required", apiErr.CaptchaRequired)
 		codes := make([]int, 0, len(apiErr.Errors))
 		for _, item := range apiErr.Errors {
 			codes = append(codes, item.Code)
 		}
 		if len(codes) > 0 {
-			event.Ints("api_error_codes", codes)
+			event = event.Ints("api_error_codes", codes)
 		}
+		recognizedCode := apiErr.ErrorCode == ""
 		switch apiErr.ErrorCode {
 		case "captcha_invalid", "tfa_invalid", "password_reset":
-			event.Str("error_code", apiErr.ErrorCode)
+			event = event.Str("error_code", apiErr.ErrorCode)
+			recognizedCode = true
 		}
+		if len(apiErr.Errors) == 0 || !recognizedCode {
+			event = withTumblrErrorShape(event, err)
+		}
+	} else {
+		event = withTumblrErrorShape(event, err)
 	}
 	event.Msg("Tumblr native password login rejected")
 }

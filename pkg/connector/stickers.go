@@ -107,7 +107,7 @@ func (tc *TumblrClient) tumblrStickerImage(ctx context.Context, stickerID string
 	}
 	packs, err := tc.getStickerPacks(ctx)
 	if err != nil {
-		zerolog.Ctx(ctx).Warn().Err(err).Str("sticker_id", stickerID).Msg("Failed to get Tumblr sticker packs, sending sticker as an image")
+		withTumblrErrorBody(zerolog.Ctx(ctx).Warn().Err(err), err).Str("sticker_id", stickerID).Msg("Failed to get Tumblr sticker packs, sending sticker as an image")
 		return tumblr.ImageUpload{}, false
 	}
 	for _, pack := range packs {
@@ -115,7 +115,7 @@ func (tc *TumblrClient) tumblrStickerImage(ctx context.Context, stickerID string
 			if candidates := sticker.Image.Candidates(); sticker.ID == stickerID && len(candidates) > 0 {
 				downloaded, err := client.DownloadImage(ctx, candidates[0].URL, tc.maxDownloadBytes())
 				if err != nil {
-					zerolog.Ctx(ctx).Warn().Err(err).Str("sticker_id", stickerID).Msg("Failed to download Tumblr sticker, sending it as an image")
+					withTumblrErrorBody(zerolog.Ctx(ctx).Warn().Err(err), err).Str("sticker_id", stickerID).Msg("Failed to download Tumblr sticker, sending it as an image")
 					return tumblr.ImageUpload{}, false
 				}
 				return tumblr.ImageUpload{Data: downloaded.Data, FileName: stickerID + tumblr.CanonicalImageExtension(downloaded.MIMEType), ContentType: downloaded.MIMEType}, true
@@ -144,6 +144,7 @@ func (tc *TumblrClient) ListImagePacks(ctx context.Context) ([]*event.ImagePackM
 	defer cancel()
 	packs, err := tc.getStickerPacks(ctx)
 	if err != nil {
+		logTumblrDriftError(zerolog.Ctx(ctx), err, "Failed to list Tumblr sticker packs")
 		return nil, err
 	}
 	metadata := make([]*event.ImagePackMetadata, 0, len(packs))
@@ -173,6 +174,7 @@ func (tc *TumblrClient) DownloadImagePack(ctx context.Context, packURL string) (
 	}
 	packs, err := tc.getStickerPacks(ctx)
 	if err != nil {
+		logTumblrDriftError(zerolog.Ctx(ctx), err, "Failed to get Tumblr sticker packs for download")
 		return nil, err
 	}
 	for i := range packs {
@@ -191,7 +193,7 @@ func (tc *TumblrClient) downloadStickerPack(ctx context.Context, pack *tumblr.St
 	metadata := tc.stickerPackMetadata(ctx, pack)
 	if candidates := pack.Image.Candidates(); metadata.AvatarURL == "" && len(candidates) > 0 {
 		if icon, err := tc.uploadSticker(ctx, client, candidates[0], pack.ID); err != nil {
-			zerolog.Ctx(ctx).Warn().Err(err).Str("pack_id", pack.ID).Msg("Failed to upload Tumblr sticker pack icon")
+			withTumblrErrorBody(zerolog.Ctx(ctx).Warn().Err(err), err).Str("pack_id", pack.ID).Msg("Failed to upload Tumblr sticker pack icon")
 		} else {
 			metadata.AvatarURL = icon.URL
 		}
@@ -211,7 +213,7 @@ func (tc *TumblrClient) downloadStickerPack(ctx context.Context, pack *tumblr.St
 		} else if errors.Is(err, errStickerUpload) || tumblr.IsTransientMediaDownloadError(err) {
 			return nil, fmt.Errorf("failed to import sticker %s: %w", sticker.ID, err)
 		} else if err != nil {
-			zerolog.Ctx(ctx).Warn().Err(err).Str("sticker_id", sticker.ID).Msg("Failed to download Tumblr sticker, skipping")
+			withTumblrErrorBody(zerolog.Ctx(ctx).Warn().Err(err), err).Str("sticker_id", sticker.ID).Msg("Failed to download Tumblr sticker, skipping")
 			continue
 		}
 		if metadata.AvatarURL == "" {

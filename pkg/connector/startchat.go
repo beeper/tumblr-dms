@@ -46,7 +46,9 @@ func (tc *TumblrClient) ResolveIdentifier(ctx context.Context, identifier string
 		if tumblr.IsNotFound(err) {
 			return nil, nil
 		}
-		return nil, wrapTumblrRespError(tc.handleRemoteError(err))
+		err = tc.handleRemoteError(err)
+		logTumblrDriftError(tc.log(), err, "Failed to resolve Tumblr blog")
+		return nil, wrapTumblrRespError(err)
 	}
 	if resp == nil || resp.Blog == nil || tumblrBlogUserID(*resp.Blog) == "" {
 		return nil, nil
@@ -76,7 +78,9 @@ func (tc *TumblrClient) SearchUsers(ctx context.Context, query string) ([]*bridg
 	}
 	resp, err := client.SearchParticipantSuggestions(ctx, meta.SelectedBlogName, query, 10)
 	if err != nil {
-		return nil, wrapTumblrRespError(tc.handleRemoteError(err))
+		err = tc.handleRemoteError(err)
+		logTumblrDriftError(tc.log(), err, "Failed to search Tumblr participant suggestions")
+		return nil, wrapTumblrRespError(err)
 	}
 	results := make([]*bridgev2.ResolveIdentifierResponse, 0, len(resp.Blogs))
 	for _, blog := range resp.Blogs {
@@ -104,7 +108,9 @@ func (tc *TumblrClient) hydrateSuggestionBlog(ctx context.Context, client *tumbl
 		if tumblr.IsNotFound(err) {
 			return tumblr.Blog{}, nil
 		}
-		return tumblr.Blog{}, tc.handleRemoteError(err)
+		err = tc.handleRemoteError(err)
+		logTumblrDriftError(tc.log(), err, "Failed to hydrate Tumblr participant suggestion")
+		return tumblr.Blog{}, err
 	}
 	if resp == nil || resp.Blog == nil || !validRemoteID(resp.Blog.UUID) {
 		return tumblr.Blog{}, nil

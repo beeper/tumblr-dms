@@ -3,6 +3,7 @@ package tumblr
 import (
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/bits"
 	"net/url"
@@ -10,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"go.mau.fi/util/shape"
 )
 
 const (
@@ -145,6 +148,7 @@ type ImageAsset struct {
 type ConversationListResponse struct {
 	Conversations []Conversation `json:"conversations"`
 	Links         ResponseLinks  `json:"links"`
+	UnknownShape  []string       `json:"-"`
 }
 
 type ParticipantSuggestionsResponse struct {
@@ -183,6 +187,7 @@ func (r *ParticipantSuggestionsResponse) UnmarshalJSON(data []byte) error {
 }
 
 func (r *ConversationListResponse) UnmarshalJSON(data []byte) error {
+	r.UnknownShape = nil
 	var direct []Conversation
 	if err := json.Unmarshal(data, &direct); err == nil {
 		r.Conversations = direct
@@ -197,10 +202,13 @@ func (r *ConversationListResponse) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &wrapped); err != nil {
 		return err
 	}
+	r.UnknownShape = nil
 	if wrapped.Conversations != nil {
 		r.Conversations = *wrapped.Conversations
 	} else if wrapped.Data != nil {
 		r.Conversations = *wrapped.Data
+	} else if s := shape.JSON(data, 3); len(s) > 0 && !(len(s) == 1 && s[0] == "object") {
+		r.UnknownShape = s
 	}
 	switch {
 	case wrapped.Links != nil:
@@ -217,9 +225,11 @@ type ConversationMessagesResponse struct {
 	Conversation *Conversation `json:"conversation"`
 	Messages     []Message     `json:"messages"`
 	Links        ResponseLinks `json:"links"`
+	RawShape     []string      `json:"-"`
 }
 
 func (r *ConversationMessagesResponse) UnmarshalJSON(data []byte) error {
+	r.RawShape = nil
 	var wrapped struct {
 		Conversation *Conversation  `json:"conversation"`
 		Messages     *[]Message     `json:"messages"`
@@ -251,6 +261,9 @@ func (r *ConversationMessagesResponse) UnmarshalJSON(data []byte) error {
 				)
 			}
 		}
+		if r.Conversation == nil || strings.TrimSpace(r.Conversation.ID) == "" {
+			r.RawShape = shape.JSON(data, 6)
+		}
 		return nil
 	}
 	var conversation Conversation
@@ -260,6 +273,9 @@ func (r *ConversationMessagesResponse) UnmarshalJSON(data []byte) error {
 	r.Conversation = &conversation
 	r.Messages = conversation.Messages.Data
 	r.Links = conversation.Messages.Links
+	if strings.TrimSpace(r.Conversation.ID) == "" {
+		r.RawShape = shape.JSON(data, 6)
+	}
 	return nil
 }
 
@@ -315,16 +331,26 @@ func nextBeforeCursor(next *ResponseLink) (string, error) {
 	if before := next.QueryParam("before"); before != "" {
 		return before, nil
 	}
-	if href := strings.TrimSpace(next.Href); href != "" {
+	href := strings.TrimSpace(next.Href)
+	if href != "" {
 		parsed, err := url.Parse(href)
 		if err != nil {
-			return "", fmt.Errorf("invalid Tumblr next-page URL: %w", err)
+			return "", &ResponseShapeError{
+				Message:  "invalid Tumblr next-page URL",
+				Cause:    err,
+				URLShape: shape.URL(href),
+				KeyNames: shape.Keys(next.QueryParams),
+			}
 		}
 		if before := strings.TrimSpace(parsed.Query().Get("before")); before != "" {
 			return before, nil
 		}
 	}
-	return "", fmt.Errorf("tumblr next-page link is missing its before cursor")
+	return "", &ResponseShapeError{
+		Message:  "tumblr next-page link is missing its before cursor",
+		URLShape: shape.URL(href),
+		KeyNames: shape.Keys(next.QueryParams),
+	}
 }
 
 func linksFromWrapped(links, underscore *ResponseLinks) ResponseLinks {
@@ -395,17 +421,17 @@ func (c *Conversation) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	if value, ok, err := decodeOptionalFlexibleInt64(extra.UnreadMessagesCount); err != nil {
-		return fmt.Errorf("decode unread_messages_count: %w", err)
+		return &ResponseShapeError{Message: "decode unread_messages_count", Cause: err, ResponseShape: shape.JSON(extra.UnreadMessagesCount, 2)}
 	} else if ok {
 		c.UnreadMessagesCount = int(value)
 	}
 	if value, ok, err := decodeOptionalFlexibleInt64(extra.LastReadTimestamp); err != nil {
-		return fmt.Errorf("decode last_read_ts: %w", err)
+		return &ResponseShapeError{Message: "decode last_read_ts", Cause: err, ResponseShape: shape.JSON(extra.LastReadTimestamp, 2)}
 	} else if ok {
 		c.LastReadTimestamp = value
 	}
 	if value, ok, err := decodeOptionalFlexibleInt64(extra.LastModifiedTimestamp); err != nil {
-		return fmt.Errorf("decode last_modified_ts: %w", err)
+		return &ResponseShapeError{Message: "decode last_modified_ts", Cause: err, ResponseShape: shape.JSON(extra.LastModifiedTimestamp, 2)}
 	} else if ok {
 		c.LastModifiedTimestamp = value
 	}
@@ -475,7 +501,11 @@ func (m *Message) UnmarshalJSON(data []byte) error {
 		Message     string          `json:"message"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
-		return err
+		var shapeErr *ResponseShapeError
+		if errors.As(err, &shapeErr) {
+			return err
+		}
+		return &ResponseShapeError{Message: "decode message", Cause: err, ResponseShape: shape.JSON(data, 4)}
 	}
 
 	m.Raw = append(m.Raw[:0], data...)
@@ -486,7 +516,7 @@ func (m *Message) UnmarshalJSON(data []byte) error {
 	if len(raw.Participant) > 0 && string(raw.Participant) != "null" {
 		participant, err := decodeMessageParticipant(raw.Participant)
 		if err != nil {
-			return err
+			return &ResponseShapeError{Message: "decode participant", Cause: err, ResponseShape: shape.JSON(raw.Participant, 3)}
 		}
 		m.Participant = participant
 	}
@@ -500,13 +530,13 @@ func (m *Message) UnmarshalJSON(data []byte) error {
 	if len(raw.Timestamp) > 0 && string(raw.Timestamp) != "null" {
 		timestamp, err := decodeFlexibleInt64(raw.Timestamp)
 		if err != nil {
-			return fmt.Errorf("decode timestamp: %w", err)
+			return &ResponseShapeError{Message: "decode timestamp", Cause: err, ResponseShape: shape.JSON(raw.Timestamp, 2)}
 		}
 		m.Timestamp = timestamp
 	} else if len(raw.TS) > 0 && string(raw.TS) != "null" {
 		timestamp, err := decodeFlexibleInt64(raw.TS)
 		if err != nil {
-			return fmt.Errorf("decode ts: %w", err)
+			return &ResponseShapeError{Message: "decode ts", Cause: err, ResponseShape: shape.JSON(raw.TS, 2)}
 		}
 		m.Timestamp = timestamp
 	}
@@ -802,7 +832,11 @@ func (p *PostRef) UnmarshalJSON(data []byte) error {
 		CommunityLabels  PostRefCommunityLabels `json:"communityLabels"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
-		return err
+		var shapeErr *ResponseShapeError
+		if errors.As(err, &shapeErr) {
+			return err
+		}
+		return &ResponseShapeError{Message: "decode post ref", Cause: err, ResponseShape: shape.JSON(data, 4)}
 	}
 	p.ID = decodeFlexibleString(raw.ID)
 	p.Summary = raw.Summary
@@ -866,7 +900,9 @@ func (c *PostRefContent) UnmarshalJSON(data []byte) error {
 	}
 	*c = PostRefContent{Type: raw.Type, Text: raw.Text}
 	if strings.EqualFold(strings.TrimSpace(raw.Type), "image") && len(raw.Media) > 0 {
-		return json.Unmarshal(raw.Media, &c.Media)
+		if err := json.Unmarshal(raw.Media, &c.Media); err != nil {
+			return &ResponseShapeError{Message: "decode post content media", Cause: err, ResponseShape: shape.JSON(raw.Media, 3)}
+		}
 	}
 	return nil
 }
@@ -1026,14 +1062,19 @@ type SendMessageRequest struct {
 
 type SendMessageResponse struct {
 	Conversation *Conversation `json:"conversation"`
+	RawShape     []string      `json:"-"`
 }
 
 func (r *SendMessageResponse) UnmarshalJSON(data []byte) error {
+	r.RawShape = nil
 	var wrapped struct {
 		Conversation *Conversation `json:"conversation"`
 	}
 	if err := json.Unmarshal(data, &wrapped); err == nil && wrapped.Conversation != nil {
 		r.Conversation = wrapped.Conversation
+		if strings.TrimSpace(r.Conversation.ID) == "" {
+			r.RawShape = shape.JSON(data, 4)
+		}
 		return nil
 	}
 	var conversation Conversation
@@ -1041,5 +1082,8 @@ func (r *SendMessageResponse) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	r.Conversation = &conversation
+	if strings.TrimSpace(r.Conversation.ID) == "" {
+		r.RawShape = shape.JSON(data, 4)
+	}
 	return nil
 }
