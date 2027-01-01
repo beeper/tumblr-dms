@@ -103,8 +103,6 @@ func (c *Client) ListBlockedBlogs(ctx context.Context, owner string) ([]Blog, er
 				if parseErr != nil {
 					return nil, &ResponseShapeError{
 						Message:  "invalid Tumblr block list continuation",
-						Cause:    parseErr,
-						URLShape: shape.URL(links.Next.Href),
 						KeyNames: shape.Keys(links.Next.QueryParams),
 					}
 				}

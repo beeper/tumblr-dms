@@ -429,7 +429,7 @@ func isAnimatedWebP(data []byte) bool {
 func (c *Client) HeadImage(ctx context.Context, rawURL string) (string, int64, error) {
 	downloadURL, err := normalizeDownloadURL(rawURL)
 	if err != nil {
-		return "", 0, attachDownloadURLShape(err, rawURL)
+		return "", 0, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodHead, downloadURL, nil)
 	if err != nil {
@@ -443,12 +443,7 @@ func (c *Client) HeadImage(ctx context.Context, rawURL string) (string, int64, e
 	defer resp.Body.Close()
 	mimeType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	if resp.StatusCode != http.StatusOK || err != nil || CanonicalImageExtension(mimeType) == "" {
-		return "", 0, &MediaDownloadError{
-			Failure:         MediaDownloadPermanent,
-			StatusCode:      resp.StatusCode,
-			ResponseHeaders: shape.Keys(resp.Header),
-			message:         "image HEAD did not return a supported content type",
-		}
+		return "", 0, fmt.Errorf("image HEAD did not return a supported content type")
 	}
 	return mimeType, resp.ContentLength, nil
 }
@@ -490,10 +485,14 @@ func (c *Client) DownloadImage(ctx context.Context, rawURL string, maxBytes int6
 			resp.StatusCode != http.StatusRequestTimeout && resp.StatusCode != http.StatusTooManyRequests {
 			failure = MediaDownloadPermanent
 		}
+		var responseHeaders []string
+		if resp.StatusCode != http.StatusNotFound && resp.StatusCode != http.StatusGone {
+			responseHeaders = shape.Keys(resp.Header)
+		}
 		return DownloadedImage{}, &MediaDownloadError{
 			Failure:         failure,
 			StatusCode:      resp.StatusCode,
-			ResponseHeaders: shape.Keys(resp.Header),
+			ResponseHeaders: responseHeaders,
 			message:         fmt.Sprintf("download failed with HTTP %d", resp.StatusCode),
 		}
 	}
@@ -626,23 +625,39 @@ func sanitizeURLShape(rawURL string) string {
 		return shape.URL(trimmed)
 	}
 	host := parsed.Host
-	hostname := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
-	if strings.HasSuffix(hostname, ".tumblr.com") && !isTrustedTumblrMediaHost(hostname) &&
-		hostname != "www.tumblr.com" && hostname != "api.tumblr.com" && hostname != "assets.tumblr.com" {
-		host = "0.tumblr.com"
-		if port := parsed.Port(); port != "" {
-			host += ":" + port
+	if host != "" {
+		hostname := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
+		switch {
+		case hostname == "tumblr.com" || hostname == "www.tumblr.com" || hostname == "api.tumblr.com" ||
+			hostname == "assets.tumblr.com" || isTrustedTumblrMediaHost(hostname):
+		case strings.HasSuffix(hostname, ".tumblr.com"):
+			host = "0.tumblr.com"
+			if port := parsed.Port(); port != "" {
+				host += ":" + port
+			}
+		default:
+			host = "0.invalid"
+			if port := parsed.Port(); port != "" {
+				host += ":" + port
+			}
+		}
+	}
+	path := ""
+	switch strings.TrimRight(parsed.Path, "/") {
+	case "/api", "/v2/conversations", "/v2/conversations/messages", "/api/v2/conversations", "/api/v2/conversations/messages":
+		path = parsed.Path
+	default:
+		if parsed.Scheme == "" && host == "" && parsed.Path != "" {
+			path = "/"
 		}
 	}
 	sanitized := url.URL{
 		Scheme:   parsed.Scheme,
 		User:     parsed.User,
 		Host:     host,
+		Path:     path,
 		RawQuery: parsed.RawQuery,
 		Fragment: parsed.Fragment,
-	}
-	if sanitized.Scheme == "" && sanitized.Host == "" && parsed.Path != "" {
-		sanitized.Path = "/"
 	}
 	return shape.URL(sanitized.String())
 }

@@ -749,6 +749,9 @@ func (tl *TumblrLogin) finishAuthentication(ctx context.Context, client *tumblr.
 		tl.logValidationError(err)
 		return nil, tumblrLoginValidationError(err)
 	}
+	if userInfo != nil && len(userInfo.UnknownShape) > 0 {
+		tl.User.Log.Warn().Strs("response_shape", userInfo.UnknownShape).Msg("Tumblr user info response had an unrecognized shape")
+	}
 	if tl.override != nil {
 		var overrideMeta *UserLoginMetadata
 		if oldClient, ok := tl.override.Client.(*TumblrClient); ok {
@@ -956,31 +959,30 @@ func (tl *TumblrLogin) logPasswordLoginRejection(err error, blackboxSessionID st
 	if !event.Enabled() {
 		return
 	}
-	event = event.
-		Str("identifier_kind", "email").
+	event.Str("identifier_kind", "email").
 		Bool("blackbox_present", strings.TrimSpace(blackboxSessionID) != "")
 	var apiErr *tumblr.Error
 	if errors.As(err, &apiErr) {
-		event = event.Int("status_code", apiErr.StatusCode).
+		event.Int("status_code", apiErr.StatusCode).
 			Bool("captcha_required", apiErr.CaptchaRequired)
 		codes := make([]int, 0, len(apiErr.Errors))
 		for _, item := range apiErr.Errors {
 			codes = append(codes, item.Code)
 		}
 		if len(codes) > 0 {
-			event = event.Ints("api_error_codes", codes)
+			event.Ints("api_error_codes", codes)
 		}
 		recognizedCode := apiErr.ErrorCode == ""
 		switch apiErr.ErrorCode {
 		case "captcha_invalid", "tfa_invalid", "password_reset":
-			event = event.Str("error_code", apiErr.ErrorCode)
+			event.Str("error_code", apiErr.ErrorCode)
 			recognizedCode = true
 		}
 		if len(apiErr.Errors) == 0 || !recognizedCode {
-			event = withTumblrErrorShape(event, err)
+			withTumblrErrorShape(event, err)
 		}
 	} else {
-		event = withTumblrErrorShape(event, err)
+		withTumblrErrorShape(event, err)
 	}
 	event.Msg("Tumblr native password login rejected")
 }

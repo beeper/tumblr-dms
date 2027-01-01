@@ -354,21 +354,31 @@ func HasDriftErrorShape(err error) bool {
 		return true
 	}
 	var bootstrapErr *BootstrapError
-	if errors.As(err, &bootstrapErr) && (bootstrapErr.URLShape != "" || len(bootstrapErr.ResponseShape) > 0) {
+	if errors.As(err, &bootstrapErr) && bootstrapErr.URLShape != "" {
 		return true
 	}
 	var mediaErr *MediaDownloadError
 	if errors.As(err, &mediaErr) && (mediaErr.URLShape != "" || len(mediaErr.ResponseShape) > 0) {
 		return true
 	}
-	var apiErr *Error
-	if errors.As(err, &apiErr) && len(apiErr.Errors) == 0 &&
-		apiErr.StatusCode >= http.StatusBadRequest && apiErr.StatusCode < http.StatusInternalServerError &&
-		apiErr.StatusCode != http.StatusNotFound && apiErr.StatusCode != http.StatusTooManyRequests &&
-		len(apiErr.ResponseShape) > 0 && !(len(apiErr.ResponseShape) == 1 && apiErr.ResponseShape[0] == "invalid") {
-		return true
-	}
 	return false
+}
+
+func isKnownLoginErrorCode(code string) bool {
+	switch code {
+	case "", "captcha_invalid", "tfa_invalid", "password_reset":
+		return true
+	default:
+		return false
+	}
+}
+
+func nonEmptyObjectShape(data []byte, maxDepth int) []string {
+	s := shape.JSON(data, maxDepth)
+	if len(s) == 0 || (len(s) == 1 && s[0] == "object") {
+		return nil
+	}
+	return s
 }
 
 func jsonBodyShape(data []byte, maxDepth int) []string {

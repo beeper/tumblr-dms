@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"time"
 
@@ -148,8 +149,10 @@ func (tc *TumblrClient) convertTumblrMessageWithMedia(ctx context.Context, porta
 						Str("message_id_hash", logIdentifierHash(message.ID)).
 						Str("message_type", logMessageType(message.Type)).
 						Int("logical_image_index", index)
-					if payloadShape := shape.JSON(message.Raw, 4); len(payloadShape) > 0 {
-						evt = evt.Strs("payload_shape", payloadShape)
+					if !isDeletedMediaError(err) {
+						if payloadShape := shape.JSON(message.Raw, 4); len(payloadShape) > 0 {
+							evt = evt.Strs("payload_shape", payloadShape)
+						}
 					}
 					evt.Msg("Using a Tumblr media notice after all image candidates failed")
 				}
@@ -171,8 +174,10 @@ func (tc *TumblrClient) fallbackTumblrPostRefGIF(message tumblr.Message, err err
 			evt = withTumblrErrorBody(evt.Err(err), err).
 				Str("message_id_hash", logIdentifierHash(message.ID)).
 				Str("message_type", logMessageType(message.Type))
-			if payloadShape := shape.JSON(message.Raw, 6); len(payloadShape) > 0 {
-				evt = evt.Strs("payload_shape", payloadShape)
+			if !isDeletedMediaError(err) {
+				if payloadShape := shape.JSON(message.Raw, 6); len(payloadShape) > 0 {
+					evt = evt.Strs("payload_shape", payloadShape)
+				}
 			}
 			evt.Msg("Using a Tumblr GIF notice because the media was unavailable")
 		}
@@ -188,8 +193,10 @@ func (tc *TumblrClient) fallbackTumblrPostRefMedia(message tumblr.Message, err e
 			evt = withTumblrErrorBody(evt.Err(err), err).
 				Str("message_id_hash", logIdentifierHash(message.ID)).
 				Str("message_type", logMessageType(message.Type))
-			if payloadShape := shape.JSON(message.Raw, 6); len(payloadShape) > 0 {
-				evt = evt.Strs("payload_shape", payloadShape)
+			if !isDeletedMediaError(err) {
+				if payloadShape := shape.JSON(message.Raw, 6); len(payloadShape) > 0 {
+					evt = evt.Strs("payload_shape", payloadShape)
+				}
 			}
 			evt.Msg("Using a Tumblr media notice because an ambiguous post could not be inspected")
 		}
@@ -197,6 +204,12 @@ func (tc *TumblrClient) fallbackTumblrPostRefMedia(message tumblr.Message, err e
 	return &bridgev2.ConvertedMessage{Parts: []*bridgev2.ConvertedMessagePart{
 		tumblrPostRefFailureNotice(message, "media", err),
 	}}
+}
+
+func isDeletedMediaError(err error) bool {
+	var downloadErr *tumblr.MediaDownloadError
+	return errors.As(err, &downloadErr) &&
+		(downloadErr.StatusCode == http.StatusNotFound || downloadErr.StatusCode == http.StatusGone)
 }
 
 func tumblrPostRefFailureNotice(message tumblr.Message, kind string, err error) *bridgev2.ConvertedMessagePart {

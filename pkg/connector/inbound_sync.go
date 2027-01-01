@@ -295,6 +295,7 @@ func (tc *TumblrClient) probeChangedConversationHeads(ctx context.Context, obser
 	for _, conversation := range resp.Conversations {
 		latestModifiedTS = max(latestModifiedTS, conversation.LastModifiedTimestamp)
 		if !validRemoteID(conversation.ID) {
+			tc.logInvalidConversationID(conversation)
 			continue
 		}
 		tc.clearListedDMBlock(ctx, conversation.ID, listBlockRevision)
@@ -575,6 +576,7 @@ func (tc *TumblrClient) reconcileConversationHead(ctx context.Context) error {
 				pageStrictlyOlderThanWatermark = false
 			}
 			if !validRemoteID(conversation.ID) {
+				tc.logInvalidConversationID(conversation)
 				continue
 			}
 			tc.clearListedDMBlock(ctx, conversation.ID, listBlockRevision)
@@ -646,6 +648,8 @@ func (tc *TumblrClient) reconcileConversationDeletions(ctx context.Context) erro
 			if validRemoteID(conversation.ID) {
 				remoteConversationIDs[conversation.ID] = struct{}{}
 				tc.clearListedDMBlock(ctx, conversation.ID, listBlockRevision)
+			} else {
+				tc.logInvalidConversationID(conversation)
 			}
 		}
 		nextBefore, cursorErr := resp.NextBefore()
@@ -765,6 +769,19 @@ func classifyConversationJobError(err error) tumblrdb.JobErrorCode {
 		}
 	}
 	return tumblrdb.JobErrorUnknown
+}
+
+func (tc *TumblrClient) logInvalidConversationID(conversation tumblr.Conversation) {
+	if log := tc.log(); log != nil {
+		evt := log.Warn()
+		if !evt.Enabled() {
+			return
+		}
+		if len(conversation.RawShape) > 0 {
+			evt.Strs("payload_shape", conversation.RawShape)
+		}
+		evt.Msg("Skipping Tumblr conversation without a valid ID")
+	}
 }
 
 func (tc *TumblrClient) logUnknownConversationListShape(resp *tumblr.ConversationListResponse) {

@@ -215,6 +215,11 @@ func (tc *TumblrClient) fetchConversationForSync(
 		if err = validateConversationHistoryResponse(conversationID, resp); err != nil {
 			return tumblr.Conversation{}, "", "", err
 		}
+		if resp.Conversation != nil && len(resp.Conversation.Messages.UnknownShape) > 0 {
+			if log := tc.log(); log != nil {
+				log.Warn().Strs("response_shape", resp.Conversation.Messages.UnknownShape).Msg("Tumblr conversation messages page had an unrecognized shape")
+			}
+		}
 		if page == 0 {
 			conversation = mergeConversationHistoryForSync(listConversation, resp)
 		}
@@ -698,10 +703,7 @@ func (tc *TumblrClient) queueConversationMessageChain(
 			outboundTransactions[message.ID],
 		)
 		if evt == nil {
-			return &tumblr.ResponseShapeError{
-				Message:       "tumblr message has an invalid ID",
-				ResponseShape: shape.JSON(message.Raw, 4),
-			}
+			return fmt.Errorf("tumblr message has an invalid ID")
 		}
 		if err := remoteEventQueueError(tc.queueRemoteEvent(evt), "tumblr message"); err != nil {
 			return err

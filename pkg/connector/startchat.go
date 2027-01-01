@@ -51,6 +51,11 @@ func (tc *TumblrClient) ResolveIdentifier(ctx context.Context, identifier string
 		return nil, wrapTumblrRespError(err)
 	}
 	if resp == nil || resp.Blog == nil || tumblrBlogUserID(*resp.Blog) == "" {
+		if resp != nil && len(resp.RawShape) > 0 {
+			if log := tc.log(); log != nil {
+				log.Warn().Strs("response_shape", resp.RawShape).Msg("Tumblr blog info response had an unrecognized shape")
+			}
+		}
 		return nil, nil
 	}
 	return tc.resolveResponseForBlog(ctx, *resp.Blog)
@@ -81,6 +86,11 @@ func (tc *TumblrClient) SearchUsers(ctx context.Context, query string) ([]*bridg
 		err = tc.handleRemoteError(err)
 		logTumblrDriftError(tc.log(), err, "Failed to search Tumblr participant suggestions")
 		return nil, wrapTumblrRespError(err)
+	}
+	if resp != nil && len(resp.UnknownShape) > 0 {
+		if log := tc.log(); log != nil {
+			log.Warn().Strs("response_shape", resp.UnknownShape).Msg("Tumblr participant suggestions response had an unrecognized shape")
+		}
 	}
 	results := make([]*bridgev2.ResolveIdentifierResponse, 0, len(resp.Blogs))
 	for _, blog := range resp.Blogs {
@@ -113,6 +123,11 @@ func (tc *TumblrClient) hydrateSuggestionBlog(ctx context.Context, client *tumbl
 		return tumblr.Blog{}, err
 	}
 	if resp == nil || resp.Blog == nil || !validRemoteID(resp.Blog.UUID) {
+		if resp != nil && len(resp.RawShape) > 0 {
+			if log := tc.log(); log != nil {
+				log.Warn().Strs("response_shape", resp.RawShape).Msg("Tumblr blog info response had an unrecognized shape")
+			}
+		}
 		return tumblr.Blog{}, nil
 	}
 	if resp.Blog.Name == "" {

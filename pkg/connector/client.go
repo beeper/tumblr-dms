@@ -505,6 +505,11 @@ func (tc *TumblrClient) runConnectionGeneration(generation *connectionGeneration
 		case <-timer.C:
 		}
 	}
+	if userInfo != nil && len(userInfo.UnknownShape) > 0 {
+		if log := tc.log(); log != nil {
+			log.Warn().Strs("response_shape", userInfo.UnknownShape).Msg("Tumblr user info response had an unrecognized shape")
+		}
+	}
 	blog, err := selectedBlogFromCurrentUser(userInfo, meta)
 	if err != nil {
 		if log := tc.log(); log != nil {
@@ -589,6 +594,11 @@ func (tc *TumblrClient) refreshRenamedSelectedBlog(ctx context.Context, client *
 	userInfo, err := client.CurrentUser(ctx)
 	if err != nil {
 		return false, tc.handleRemoteError(err)
+	}
+	if userInfo != nil && len(userInfo.UnknownShape) > 0 {
+		if log := tc.log(); log != nil {
+			log.Warn().Strs("response_shape", userInfo.UnknownShape).Msg("Tumblr user info response had an unrecognized shape")
+		}
 	}
 	meta, err := tc.validatedLoginMetadata()
 	if err != nil {
@@ -1165,11 +1175,18 @@ func (tc *TumblrClient) sendMatrixMessageToTumblr(ctx context.Context, msg *brid
 	if persisted.ConversationID == "" {
 		if pendingMeta == nil || resp == nil || resp.Conversation == nil || !validRemoteID(resp.Conversation.ID) ||
 			!equalParticipantIDs(pendingMeta.PendingParticipantIDs, conversationParticipantIDs(*resp.Conversation)) {
+			sendErr := error(fmt.Errorf("tumblr send response did not identify the expected conversation participants"))
+			if resp != nil && len(resp.RawShape) > 0 {
+				sendErr = &tumblr.ResponseShapeError{
+					Message:       sendErr.Error(),
+					ResponseShape: resp.RawShape,
+				}
+			}
 			return tc.keepOutboundPendingAfterSubmit(
 				ctx,
 				persisted,
 				dbMessage,
-				fmt.Errorf("tumblr send response did not identify the expected conversation participants"),
+				sendErr,
 			)
 		}
 		conversationID = resp.Conversation.ID
@@ -1199,7 +1216,7 @@ func (tc *TumblrClient) sendMatrixMessageToTumblr(ctx context.Context, msg *brid
 			resp.Conversation,
 		); reconcileErr != nil {
 			if log := tc.log(); log != nil {
-				log.Warn().Err(reconcileErr).Msg("Could not reconcile the Tumblr send response")
+				withTumblrErrorBody(log.Warn().Err(reconcileErr), reconcileErr).Msg("Could not reconcile the Tumblr send response")
 			}
 		}
 	}

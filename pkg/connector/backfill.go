@@ -96,6 +96,11 @@ func (tc *TumblrClient) FetchMessages(ctx context.Context, params bridgev2.Fetch
 		logTumblrDriftError(tc.log(), err, "Tumblr conversation history response had an unexpected shape")
 		return nil, err
 	}
+	if resp.Conversation != nil && len(resp.Conversation.Messages.UnknownShape) > 0 {
+		if log := tc.log(); log != nil {
+			log.Warn().Strs("response_shape", resp.Conversation.Messages.UnknownShape).Msg("Tumblr conversation messages page had an unrecognized shape")
+		}
+	}
 	backfill, err := tc.backfillResponseFromMessages(ctx, params.Portal, resp.Messages, false)
 	if err != nil {
 		return nil, err
@@ -118,27 +123,22 @@ func validateConversationHistoryResponse(conversationID string, resp *tumblr.Con
 		return fmt.Errorf("conversation history response is missing")
 	}
 	if resp.Conversation == nil {
-		if len(resp.RawShape) > 0 {
-			return &tumblr.ResponseShapeError{
-				Message:       "conversation history response did not include conversation metadata",
-				ResponseShape: resp.RawShape,
-			}
-		}
-		return fmt.Errorf("conversation history response did not include conversation metadata")
+		return conversationHistoryShapeError("conversation history response did not include conversation metadata", resp.RawShape)
 	}
 	if !validRemoteID(resp.Conversation.ID) {
-		if len(resp.RawShape) > 0 {
-			return &tumblr.ResponseShapeError{
-				Message:       "conversation history response did not include a valid conversation ID",
-				ResponseShape: resp.RawShape,
-			}
-		}
-		return fmt.Errorf("conversation history response did not include a valid conversation ID")
+		return conversationHistoryShapeError("conversation history response did not include a valid conversation ID", resp.RawShape)
 	}
 	if resp.Conversation.ID != conversationID {
 		return fmt.Errorf("conversation history response ID did not match requested conversation")
 	}
 	return nil
+}
+
+func conversationHistoryShapeError(message string, rawShape []string) error {
+	if len(rawShape) > 0 {
+		return &tumblr.ResponseShapeError{Message: message, ResponseShape: rawShape}
+	}
+	return fmt.Errorf("%s", message)
 }
 
 func (tc *TumblrClient) backfillLimit(requested int) int {

@@ -1038,6 +1038,7 @@ func (tc *TumblrClient) recoverOutboundConversationBinding(ctx context.Context, 
 		if fetchErr != nil {
 			return "", tc.handleRemoteError(fetchErr)
 		}
+		tc.logUnknownConversationListShape(resp)
 		for _, conversation := range resp.Conversations {
 			if validRemoteID(conversation.ID) && tc.outboundPortalMatchesConversation(send.PortalKey, conversation) {
 				return tc.bindOutboundSendToConversation(ctx, send, conversation.ID)

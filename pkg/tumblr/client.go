@@ -729,23 +729,23 @@ func (c *Client) bootstrapFromHTML(html string) error {
 }
 
 func normalizeBootstrapAPIURL(rawAPIURL, webBaseURL string) (string, error) {
-	trimmedAPIURL := strings.TrimSpace(rawAPIURL)
+	urlShape := sanitizeURLShape(rawAPIURL)
 	webURL, err := url.Parse(strings.TrimRight(webBaseURL, "/"))
 	if err != nil || webURL.Scheme == "" || webURL.Host == "" {
-		return "", &BootstrapError{Message: "Tumblr messaging page included an invalid API URL", URLShape: shape.URL(trimmedAPIURL)}
+		return "", &BootstrapError{Message: "Tumblr messaging page included an invalid API URL", URLShape: urlShape}
 	}
-	parsed, err := url.Parse(trimmedAPIURL)
+	parsed, err := url.Parse(strings.TrimSpace(rawAPIURL))
 	if err != nil {
-		return "", &BootstrapError{Message: "Tumblr messaging page included an invalid API URL", URLShape: shape.URL(trimmedAPIURL)}
+		return "", &BootstrapError{Message: "Tumblr messaging page included an invalid API URL", URLShape: urlShape}
 	}
 	parsed = webURL.ResolveReference(parsed)
 	if parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || parsed.Opaque != "" {
-		return "", &BootstrapError{Message: "Tumblr messaging page included an invalid API URL", URLShape: shape.URL(trimmedAPIURL)}
+		return "", &BootstrapError{Message: "Tumblr messaging page included an invalid API URL", URLShape: urlShape}
 	}
 	if isSameOrigin(parsed, webURL) || isTrustedTumblrAPIOrigin(parsed) {
 		return strings.TrimRight(parsed.String(), "/"), nil
 	}
-	return "", &BootstrapError{Message: "Tumblr messaging page included an unsafe API URL", URLShape: shape.URL(trimmedAPIURL)}
+	return "", &BootstrapError{Message: "Tumblr messaging page included an unsafe API URL", URLShape: urlShape}
 }
 
 func isSameOrigin(parsed, webURL *url.URL) bool {
@@ -1243,13 +1243,6 @@ func (c *Client) SendPostRefToParticipants(ctx context.Context, senderParticipan
 
 func validateSendResponseConversation(response *SendMessageResponse, expectedConversationID string) error {
 	if response == nil || response.Conversation == nil {
-		var rawShape []string
-		if response != nil {
-			rawShape = response.RawShape
-		}
-		if len(rawShape) > 0 {
-			return &ResponseShapeError{Message: "send response conversation metadata is missing", ResponseShape: rawShape}
-		}
 		return fmt.Errorf("send response conversation metadata is missing")
 	}
 	conversationID, err := requireIdentifierValue(response.Conversation.ID, "send response conversation ID")
@@ -1710,8 +1703,12 @@ func (c *Client) doOnceWithRedirectPolicy(ctx context.Context, method, path stri
 		}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		var responseHeaders []string
-		if len(envelope.Errors) == 0 {
+		errorCode := strings.TrimSpace(envelope.ErrorCode)
+		var responseShape, responseHeaders []string
+		if (len(envelope.Errors) == 0 && resp.StatusCode != http.StatusNotFound) || !isKnownLoginErrorCode(errorCode) {
+			responseShape = jsonBodyShape(responseBody, 4)
+		}
+		if len(envelope.Errors) == 0 && resp.StatusCode != http.StatusNotFound {
 			responseHeaders = shape.Keys(resp.Header)
 		}
 		apiErr := &Error{
@@ -1719,9 +1716,9 @@ func (c *Client) doOnceWithRedirectPolicy(ctx context.Context, method, path stri
 			Status:          safeErrorDetail(resp.Status),
 			Errors:          safeAPIErrors(envelope.Errors),
 			Body:            safeErrorBody(responseBody),
-			ErrorCode:       strings.TrimSpace(envelope.ErrorCode),
+			ErrorCode:       errorCode,
 			CaptchaRequired: envelope.CaptchaRequired,
-			ResponseShape:   shape.JSON(responseBody, 4),
+			ResponseShape:   responseShape,
 			ResponseHeaders: responseHeaders,
 			requestCSRF:     requestCSRF,
 			responseCSRF:    csrf,
@@ -1730,8 +1727,12 @@ func (c *Client) doOnceWithRedirectPolicy(ctx context.Context, method, path stri
 		return apiErr
 	}
 	if envelope.Meta.Status != 0 && (envelope.Meta.Status < 200 || envelope.Meta.Status >= 300) {
-		var responseHeaders []string
-		if len(envelope.Errors) == 0 {
+		errorCode := strings.TrimSpace(envelope.ErrorCode)
+		var responseShape, responseHeaders []string
+		if (len(envelope.Errors) == 0 && envelope.Meta.Status != http.StatusNotFound) || !isKnownLoginErrorCode(errorCode) {
+			responseShape = jsonBodyShape(responseBody, 4)
+		}
+		if len(envelope.Errors) == 0 && envelope.Meta.Status != http.StatusNotFound {
 			responseHeaders = shape.Keys(resp.Header)
 		}
 		apiErr := &Error{
@@ -1739,9 +1740,9 @@ func (c *Client) doOnceWithRedirectPolicy(ctx context.Context, method, path stri
 			Status:          safeAPIMetaStatus(envelope.Meta.Status, envelope.Meta.Msg),
 			Errors:          safeAPIErrors(envelope.Errors),
 			Body:            safeErrorBody(responseBody),
-			ErrorCode:       strings.TrimSpace(envelope.ErrorCode),
+			ErrorCode:       errorCode,
 			CaptchaRequired: envelope.CaptchaRequired,
-			ResponseShape:   shape.JSON(responseBody, 4),
+			ResponseShape:   responseShape,
 			ResponseHeaders: responseHeaders,
 			requestCSRF:     requestCSRF,
 			responseCSRF:    csrf,
