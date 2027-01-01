@@ -799,6 +799,11 @@ func (tc *TumblrClient) GetChatInfo(ctx context.Context, portal *bridgev2.Portal
 			return nil, remoteErr
 		}
 		if resp != nil && resp.Conversation != nil {
+			if len(resp.RawShape) > 0 {
+				if log := tc.log(); log != nil {
+					log.Warn().Strs("response_shape", resp.RawShape).Msg("Tumblr conversation info response had an unrecognized shape")
+				}
+			}
 			nextBefore, _ := resp.NextBefore()
 			canBackfill := portal.MXID == "" && strings.TrimSpace(nextBefore) != ""
 			return tc.chatInfoFromConversation(*resp.Conversation, canBackfill), nil

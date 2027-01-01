@@ -106,17 +106,15 @@ func (r *BlogInfoResponse) UnmarshalJSON(data []byte) error {
 	}
 	var blog Blog
 	if err := json.Unmarshal(data, &blog); err != nil {
-		if wrappedErr != nil {
-			return wrappedErr
-		}
 		return err
-	}
-	if strings.TrimSpace(blog.UUID) == "" && strings.TrimSpace(blog.Name) == "" && wrappedErr != nil {
-		return wrappedErr
 	}
 	r.Blog = &blog
 	if strings.TrimSpace(r.Blog.UUID) == "" && strings.TrimSpace(r.Blog.Name) == "" {
-		r.RawShape = nonEmptyObjectShape(data, 3)
+		if errShape := ErrorShape(wrappedErr); len(errShape) > 0 {
+			r.RawShape = errShape
+		} else {
+			r.RawShape = nonEmptyObjectShape(data, 3)
+		}
 	}
 	return nil
 }
@@ -323,19 +321,17 @@ func (r *ConversationMessagesResponse) UnmarshalJSON(data []byte) error {
 	}
 	var conversation Conversation
 	if err := json.Unmarshal(data, &conversation); err != nil {
-		if wrappedErr != nil {
-			return wrappedErr
-		}
 		return err
-	}
-	if strings.TrimSpace(conversation.ID) == "" && wrappedErr != nil {
-		return wrappedErr
 	}
 	r.Conversation = &conversation
 	r.Messages = conversation.Messages.Data
 	r.Links = conversation.Messages.Links
 	if strings.TrimSpace(r.Conversation.ID) == "" {
-		r.RawShape = shape.JSON(data, 6)
+		if errShape := ErrorShape(wrappedErr); len(errShape) > 0 {
+			r.RawShape = errShape
+		} else {
+			r.RawShape = shape.JSON(data, 6)
+		}
 	}
 	return nil
 }
@@ -1151,17 +1147,15 @@ func (r *SendMessageResponse) UnmarshalJSON(data []byte) error {
 	}
 	var conversation Conversation
 	if err := json.Unmarshal(data, &conversation); err != nil {
-		if wrappedErr != nil {
-			return wrappedErr
-		}
 		return err
-	}
-	if strings.TrimSpace(conversation.ID) == "" && wrappedErr != nil {
-		return wrappedErr
 	}
 	r.Conversation = &conversation
 	if strings.TrimSpace(r.Conversation.ID) == "" {
-		r.RawShape = shape.JSON(data, 4)
+		if errShape := ErrorShape(wrappedErr); len(errShape) > 0 {
+			r.RawShape = errShape
+		} else {
+			r.RawShape = shape.JSON(data, 4)
+		}
 	}
 	return nil
 }
