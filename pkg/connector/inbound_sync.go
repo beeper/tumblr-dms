@@ -287,6 +287,7 @@ func (tc *TumblrClient) probeChangedConversationHeads(ctx context.Context, obser
 	if err != nil {
 		return 0, false, tc.handleRemoteError(err)
 	}
+	tc.logUnknownConversationListShape(resp)
 
 	latestModifiedTS := int64(0)
 	queued := false
@@ -294,6 +295,7 @@ func (tc *TumblrClient) probeChangedConversationHeads(ctx context.Context, obser
 	for _, conversation := range resp.Conversations {
 		latestModifiedTS = max(latestModifiedTS, conversation.LastModifiedTimestamp)
 		if !validRemoteID(conversation.ID) {
+			tc.logInvalidConversationID(conversation)
 			continue
 		}
 		tc.clearListedDMBlock(ctx, conversation.ID, listBlockRevision)
@@ -567,12 +569,14 @@ func (tc *TumblrClient) reconcileConversationHead(ctx context.Context) error {
 		if fetchErr != nil {
 			return tc.handleRemoteError(fetchErr)
 		}
+		tc.logUnknownConversationListShape(resp)
 		pageStrictlyOlderThanWatermark := previousWatermark > 0 && len(resp.Conversations) > 0
 		for _, conversation := range resp.Conversations {
 			if conversation.LastModifiedTimestamp <= 0 || conversation.LastModifiedTimestamp >= previousWatermark {
 				pageStrictlyOlderThanWatermark = false
 			}
 			if !validRemoteID(conversation.ID) {
+				tc.logInvalidConversationID(conversation)
 				continue
 			}
 			tc.clearListedDMBlock(ctx, conversation.ID, listBlockRevision)
@@ -639,10 +643,13 @@ func (tc *TumblrClient) reconcileConversationDeletions(ctx context.Context) erro
 		if resp == nil {
 			return fmt.Errorf("tumblr conversation list response is missing")
 		}
+		tc.logUnknownConversationListShape(resp)
 		for _, conversation := range resp.Conversations {
 			if validRemoteID(conversation.ID) {
 				remoteConversationIDs[conversation.ID] = struct{}{}
 				tc.clearListedDMBlock(ctx, conversation.ID, listBlockRevision)
+			} else {
+				tc.logInvalidConversationID(conversation)
 			}
 		}
 		nextBefore, cursorErr := resp.NextBefore()
@@ -762,6 +769,30 @@ func classifyConversationJobError(err error) tumblrdb.JobErrorCode {
 		}
 	}
 	return tumblrdb.JobErrorUnknown
+}
+
+func (tc *TumblrClient) logInvalidConversationID(conversation tumblr.Conversation) {
+	if log := tc.log(); log != nil {
+		evt := log.Warn()
+		if !evt.Enabled() {
+			return
+		}
+		if len(conversation.RawShape) > 0 {
+			evt.Strs("payload_shape", conversation.RawShape)
+		}
+		evt.Msg("Skipping Tumblr conversation without a valid ID")
+	}
+}
+
+func (tc *TumblrClient) logUnknownConversationListShape(resp *tumblr.ConversationListResponse) {
+	if resp == nil || len(resp.UnknownShape) == 0 {
+		return
+	}
+	if log := tc.log(); log != nil {
+		log.Warn().
+			Strs("response_shape", resp.UnknownShape).
+			Msg("Tumblr conversation list response had an unrecognized shape")
+	}
 }
 
 func (tc *TumblrClient) rateLimitRemaining() time.Duration {

@@ -2,12 +2,15 @@ package tumblr
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strconv"
 	"time"
+
+	"go.mau.fi/util/shape"
 )
 
 const maxBlockListEmptyPages = 5
@@ -37,19 +40,30 @@ func (c *Client) ListBlockedBlogs(ctx context.Context, owner string) ([]Blog, er
 	seenIDs := make(map[string]bool)
 	emptyPages := 0
 	for offset := 0; ; {
+		var raw json.RawMessage
+		err := c.do(ctx, http.MethodGet, "/v2/blog/"+url.PathEscape(owner)+"/blocks", url.Values{
+			"limit": {"20"}, "offset": {strconv.Itoa(offset)},
+		}, nil, &raw)
+		if err != nil {
+			return nil, err
+		}
 		var page struct {
 			Blogs *[]Blog        `json:"blockedTumblelogs"`
 			Links *ResponseLinks `json:"links"`
 			Other *ResponseLinks `json:"_links"`
 		}
-		err := c.do(ctx, http.MethodGet, "/v2/blog/"+url.PathEscape(owner)+"/blocks", url.Values{
-			"limit": {"20"}, "offset": {strconv.Itoa(offset)},
-		}, nil, &page)
-		if err != nil {
-			return nil, err
+		if err = json.Unmarshal(raw, &page); err != nil {
+			return nil, &ResponseShapeError{
+				Message:       "failed to parse Tumblr block list",
+				Cause:         err,
+				ResponseShape: shape.JSON(raw, 4),
+			}
 		}
 		if page.Blogs == nil {
-			return nil, fmt.Errorf("invalid Tumblr block list")
+			return nil, &ResponseShapeError{
+				Message:       "invalid Tumblr block list",
+				ResponseShape: shape.JSON(raw, 3),
+			}
 		}
 		previousCount := len(blogs)
 		for _, blog := range *page.Blogs {
@@ -77,19 +91,34 @@ func (c *Client) ListBlockedBlogs(ctx context.Context, owner string) ([]Blog, er
 		next := offset + len(*page.Blogs)
 		if links != nil && links.Next != nil {
 			if links.Next.Method != "" && links.Next.Method != http.MethodGet {
-				return nil, fmt.Errorf("invalid Tumblr block list continuation method")
+				return nil, &ResponseShapeError{
+					Message:  "invalid Tumblr block list continuation method",
+					KeyNames: shape.Keys(links.Next.QueryParams),
+				}
 			}
 			value := links.Next.QueryParam("offset")
+			var hrefQuery url.Values
 			if value == "" {
 				parsed, parseErr := url.Parse(links.Next.Href)
 				if parseErr != nil {
-					return nil, fmt.Errorf("invalid Tumblr block list continuation")
+					return nil, &ResponseShapeError{
+						Message:  "invalid Tumblr block list continuation",
+						KeyNames: shape.Keys(links.Next.QueryParams),
+					}
 				}
-				value = parsed.Query().Get("offset")
+				hrefQuery = parsed.Query()
+				value = hrefQuery.Get("offset")
 			}
 			parsed, parseErr := strconv.Atoi(value)
 			if parseErr != nil || parsed <= offset {
-				return nil, fmt.Errorf("tumblr block list continuation did not advance")
+				keys := shape.Keys(links.Next.QueryParams)
+				if len(keys) == 0 && len(hrefQuery) > 0 {
+					keys = shape.Keys(hrefQuery)
+				}
+				return nil, &ResponseShapeError{
+					Message:  "tumblr block list continuation did not advance",
+					KeyNames: keys,
+				}
 			}
 			next = parsed
 		} else if len(*page.Blogs) < 20 {

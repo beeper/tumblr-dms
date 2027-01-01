@@ -48,9 +48,35 @@ func withTumblrErrorBody(evt *zerolog.Event, err error) *zerolog.Event {
 		return evt
 	}
 	if body := tumblr.ErrorBody(err); body != "" {
-		return evt.Str("response_body", body)
+		evt = evt.Str("response_body", body)
+	}
+	return withTumblrErrorShape(evt, err)
+}
+
+func withTumblrErrorShape(evt *zerolog.Event, err error) *zerolog.Event {
+	if evt == nil || !evt.Enabled() {
+		return evt
+	}
+	if responseShape := tumblr.ErrorShape(err); len(responseShape) > 0 {
+		evt = evt.Strs("response_shape", responseShape)
+	}
+	if headers := tumblr.ErrorHeaders(err); len(headers) > 0 {
+		evt = evt.Strs("response_headers", headers)
+	}
+	if urlShape := tumblr.ErrorURLShape(err); urlShape != "" {
+		evt = evt.Str("url_shape", urlShape)
+	}
+	if keys := tumblr.ErrorKeyNames(err); len(keys) > 0 {
+		evt = evt.Strs("query_param_keys", keys)
 	}
 	return evt
+}
+
+func logTumblrDriftError(log *zerolog.Logger, err error, msg string) {
+	if log == nil || err == nil || !tumblr.HasDriftErrorShape(err) {
+		return
+	}
+	withTumblrErrorBody(log.Warn().Err(err), err).Msg(msg)
 }
 
 // isTumblrTemporaryFailure reports failures that are expected to clear up on

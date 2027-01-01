@@ -13,6 +13,7 @@ import (
 
 	"git.min.rip/min/webpush-client-go/rfc8291"
 	"github.com/rs/zerolog"
+	"go.mau.fi/util/shape"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/status"
 
@@ -127,6 +128,7 @@ func (tc *TumblrClient) ConnectBackground(ctx context.Context, params *bridgev2.
 	}
 	ctx = context.WithValue(ctx, tumblrBackgroundSyncContextKey{}, true)
 	if err = tc.handleWebPushPayload(ctx, params.RawData); err != nil {
+		logTumblrDriftError(tc.log(), err, "Failed to handle Tumblr background push payload")
 		return err
 	}
 	return tc.processDueConversationJobs(ctx, 0)
@@ -560,7 +562,7 @@ func (tc *TumblrClient) runPushReceiver(generation *connectionGeneration, prepar
 				}
 				if messageErr != nil {
 					if log := tc.log(); log != nil {
-						log.Warn().Err(messageErr).Str("persistent_id_hash", logIdentifierHash(ev.PersistentID)).Msg("Failed to durably handle Tumblr web push message")
+						withTumblrErrorBody(log.Warn().Err(messageErr), messageErr).Str("persistent_id_hash", logIdentifierHash(ev.PersistentID)).Msg("Failed to durably handle Tumblr web push message")
 					}
 					continue
 				}
@@ -773,10 +775,15 @@ func removePushRegistration(registrations []*PushRegistration, candidate *PushRe
 func (tc *TumblrClient) handlePushReceiverMessage(ctx context.Context, event pushreceiver.MessageEvent) error {
 	if strings.TrimSpace(event.AppID) == "" || len(event.RawData) == 0 {
 		if log := tc.log(); log != nil {
-			log.Warn().
-				Bool("has_app_id", strings.TrimSpace(event.AppID) != "").
-				Int("raw_data_len", len(event.RawData)).
-				Msg("Ignoring Tumblr web push message with missing app ID or data")
+			if evt := log.Warn(); evt.Enabled() {
+				evt = evt.
+					Bool("has_app_id", strings.TrimSpace(event.AppID) != "").
+					Int("raw_data_len", len(event.RawData))
+				if appDataKeys := pushAppDataKeys(event); len(appDataKeys) > 0 {
+					evt = evt.Strs("app_data_keys", appDataKeys)
+				}
+				evt.Msg("Ignoring Tumblr web push message with missing app ID or data")
+			}
 		}
 		return nil
 	}
@@ -806,6 +813,19 @@ func pushAppDataValue(event pushreceiver.MessageEvent, key string) string {
 		}
 	}
 	return ""
+}
+
+func pushAppDataKeys(event pushreceiver.MessageEvent) []string {
+	if len(event.AppData) == 0 {
+		return nil
+	}
+	keys := make(map[string]struct{}, len(event.AppData))
+	for _, item := range event.AppData {
+		if key := strings.TrimSpace(item.GetKey()); key != "" {
+			keys[key] = struct{}{}
+		}
+	}
+	return shape.Keys(keys)
 }
 
 func (tc *TumblrClient) savePushPersistentID(ctx context.Context, registrationToken, persistentID string) error {
@@ -983,29 +1003,40 @@ func (tc *TumblrClient) pushRegistrationRoleForAppID(appID string) string {
 }
 
 func (tc *TumblrClient) handleWebPushPayload(ctx context.Context, data json.RawMessage) error {
-	conversationPush, err := tc.conversationFromPushPayload(data)
+	conversationPush, payload, err := tc.conversationFromPushPayload(data)
 	if errors.Is(err, errPushWithoutConversation) {
 		if log := tc.log(); log != nil {
-			log.Debug().Msg("Ignoring Tumblr push without a conversation")
+			if evt := log.Debug(); evt.Enabled() {
+				if payloadShape := shape.JSON(payload, 4); len(payloadShape) > 0 {
+					evt = evt.Strs("payload_shape", payloadShape)
+				}
+				evt.Msg("Ignoring Tumblr push without a conversation")
+			}
 		}
 		return nil
 	} else if errors.Is(err, errUndecryptablePush) {
 		if log := tc.log(); log != nil {
-			evt := log.Warn().Err(err)
-			var envelope webPushPayload
-			if json.Unmarshal(normalizePushJSON(data), &envelope) == nil {
-				payload, _ := webPushDataBytes(envelope.Data)
-				evt = evt.
-					Str("content_encoding", envelope.ContentEncoding).
-					Bool("has_encryption", strings.TrimSpace(envelope.Encryption) != "").
-					Bool("has_crypto_key", strings.TrimSpace(envelope.CryptoKey) != "").
-					Int("payload_len", len(payload)).
-					Str("app_id_registration", tc.pushRegistrationRoleForAppID(envelope.RegID))
-				if envelope.Sent > 0 {
-					evt = evt.Dur("push_age", time.Since(time.UnixMilli(envelope.Sent)))
+			if evt := log.Warn(); evt.Enabled() {
+				evt = evt.Err(err)
+				normalized := normalizePushJSON(data)
+				var envelope webPushPayload
+				if json.Unmarshal(normalized, &envelope) == nil {
+					payloadBytes, _ := webPushDataBytes(envelope.Data)
+					evt = evt.
+						Str("content_encoding", envelope.ContentEncoding).
+						Bool("has_encryption", strings.TrimSpace(envelope.Encryption) != "").
+						Bool("has_crypto_key", strings.TrimSpace(envelope.CryptoKey) != "").
+						Int("payload_len", len(payloadBytes)).
+						Str("app_id_registration", tc.pushRegistrationRoleForAppID(envelope.RegID))
+					if envelope.Sent > 0 {
+						evt = evt.Dur("push_age", time.Since(time.UnixMilli(envelope.Sent)))
+					}
 				}
+				if envelopeShape := shape.JSON(normalized, 2); len(envelopeShape) > 0 {
+					evt = evt.Strs("envelope_shape", envelopeShape)
+				}
+				evt.Msg("Dropping Tumblr push that can't be decrypted with this login's push keys")
 			}
-			evt.Msg("Dropping Tumblr push that can't be decrypted with this login's push keys")
 		}
 		return nil
 	} else if err != nil {
@@ -1032,23 +1063,23 @@ func (tc *TumblrClient) handleWebPushPayload(ctx context.Context, data json.RawM
 	return tc.enqueueConversationSync(ctx, conversationPush.ConversationID)
 }
 
-func (tc *TumblrClient) conversationFromPushPayload(data json.RawMessage) (tumblrConversationPush, error) {
+func (tc *TumblrClient) conversationFromPushPayload(data json.RawMessage) (tumblrConversationPush, []byte, error) {
 	payload, err := tc.decodePushPayload(data)
 	if err != nil {
-		return tumblrConversationPush{}, err
+		return tumblrConversationPush{}, nil, err
 	}
 	value, err := decodePushJSON(payload)
 	if err != nil {
-		return tumblrConversationPush{}, err
+		return tumblrConversationPush{}, payload, err
 	}
 	conversationPush, found := findViewConversationPush(value)
 	if !found {
 		conversationPush.ConversationID = findConversationID(value)
 	}
 	if !validRemoteID(conversationPush.ConversationID) {
-		return tumblrConversationPush{}, errPushWithoutConversation
+		return tumblrConversationPush{}, payload, errPushWithoutConversation
 	}
-	return conversationPush, nil
+	return conversationPush, payload, nil
 }
 
 func (tc *TumblrClient) decodePushPayload(data json.RawMessage) ([]byte, error) {
@@ -1109,7 +1140,11 @@ func webPushDataBytes(data json.RawMessage) ([]byte, error) {
 	if data[0] == '"' {
 		var encoded string
 		if err := json.Unmarshal(data, &encoded); err != nil {
-			return nil, fmt.Errorf("failed to parse Tumblr web push data string: %w", err)
+			return nil, &tumblr.ResponseShapeError{
+				Message:       "failed to parse Tumblr web push data string",
+				Cause:         err,
+				ResponseShape: shape.JSON(data, 2),
+			}
 		}
 		if decoded, err := base64.StdEncoding.DecodeString(encoded); err == nil {
 			return decoded, nil
@@ -1143,7 +1178,11 @@ func decodePushJSON(data []byte) (any, error) {
 	decoder.UseNumber()
 	var value any
 	if err := decoder.Decode(&value); err != nil {
-		return nil, fmt.Errorf("failed to parse Tumblr push JSON: %w", err)
+		return nil, &tumblr.ResponseShapeError{
+			Message:       "failed to parse Tumblr push JSON",
+			Cause:         err,
+			ResponseShape: shape.JSON(data, 4),
+		}
 	}
 	return value, nil
 }

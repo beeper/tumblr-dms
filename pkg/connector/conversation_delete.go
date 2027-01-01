@@ -144,7 +144,7 @@ func (tc *TumblrClient) handleRemoteConversationDelete(
 				return nil
 			}
 			if log := tc.log(); log != nil {
-				log.Warn().Err(probeErr).
+				withTumblrErrorBody(log.Warn().Err(probeErr), probeErr).
 					Str("conversation_id_hash", logIdentifierHash(conversationID)).
 					Msg("Tumblr still lists a conversation whose history returned not found, keeping its room")
 			}
@@ -275,6 +275,7 @@ func (tc *TumblrClient) conversationStillListed(
 		if resp == nil {
 			return false, fmt.Errorf("tumblr conversation list response is missing")
 		}
+		tc.logUnknownConversationListShape(resp)
 		for _, conversation := range resp.Conversations {
 			if conversation.ID == conversationID {
 				return true, nil

@@ -21,6 +21,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"go.mau.fi/util/shape"
 )
 
 const (
@@ -660,11 +662,14 @@ func (c *Client) bootstrap(ctx context.Context) error {
 		return &BootstrapError{StatusCode: http.StatusUnauthorized, Message: "Tumblr session is not logged in", Auth: true}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		errBody, errShape := readBootstrapError(resp.Body)
 		return &BootstrapError{
-			StatusCode: resp.StatusCode,
-			Message:    fmt.Sprintf("failed to load Tumblr messaging page: HTTP %d", resp.StatusCode),
-			Body:       readBootstrapErrorBody(resp.Body),
-			Auth:       resp.StatusCode == http.StatusUnauthorized,
+			StatusCode:      resp.StatusCode,
+			Message:         fmt.Sprintf("failed to load Tumblr messaging page: HTTP %d", resp.StatusCode),
+			Body:            errBody,
+			Auth:            resp.StatusCode == http.StatusUnauthorized,
+			ResponseShape:   errShape,
+			ResponseHeaders: shape.Keys(resp.Header),
 		}
 	}
 	body, err := readLimitedBody(resp.Body, maxBootstrapPageBytes, "Tumblr messaging page")
@@ -674,7 +679,14 @@ func (c *Client) bootstrap(ctx context.Context) error {
 	if loggedOutRe.Match(body) {
 		return &BootstrapError{StatusCode: http.StatusUnauthorized, Message: "Tumblr session is not logged in", Auth: true}
 	}
-	return c.bootstrapFromHTML(string(body))
+	if err = c.bootstrapFromHTML(string(body)); err != nil {
+		var bootstrapErr *BootstrapError
+		if errors.As(err, &bootstrapErr) && len(bootstrapErr.ResponseHeaders) == 0 {
+			bootstrapErr.ResponseHeaders = shape.Keys(resp.Header)
+		}
+		return err
+	}
+	return nil
 }
 
 func isLoginPath(rawPath string) bool {
@@ -717,22 +729,23 @@ func (c *Client) bootstrapFromHTML(html string) error {
 }
 
 func normalizeBootstrapAPIURL(rawAPIURL, webBaseURL string) (string, error) {
+	urlShape := sanitizeURLShape(rawAPIURL)
 	webURL, err := url.Parse(strings.TrimRight(webBaseURL, "/"))
 	if err != nil || webURL.Scheme == "" || webURL.Host == "" {
-		return "", &BootstrapError{Message: "Tumblr messaging page included an invalid API URL"}
+		return "", &BootstrapError{Message: "Tumblr messaging page included an invalid API URL", URLShape: urlShape}
 	}
 	parsed, err := url.Parse(strings.TrimSpace(rawAPIURL))
 	if err != nil {
-		return "", &BootstrapError{Message: "Tumblr messaging page included an invalid API URL"}
+		return "", &BootstrapError{Message: "Tumblr messaging page included an invalid API URL", URLShape: urlShape}
 	}
 	parsed = webURL.ResolveReference(parsed)
 	if parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || parsed.Opaque != "" {
-		return "", &BootstrapError{Message: "Tumblr messaging page included an invalid API URL"}
+		return "", &BootstrapError{Message: "Tumblr messaging page included an invalid API URL", URLShape: urlShape}
 	}
 	if isSameOrigin(parsed, webURL) || isTrustedTumblrAPIOrigin(parsed) {
 		return strings.TrimRight(parsed.String(), "/"), nil
 	}
-	return "", &BootstrapError{Message: "Tumblr messaging page included an unsafe API URL"}
+	return "", &BootstrapError{Message: "Tumblr messaging page included an unsafe API URL", URLShape: urlShape}
 }
 
 func isSameOrigin(parsed, webURL *url.URL) bool {
@@ -767,7 +780,10 @@ func (c *Client) bootstrapHTTPClient() *http.Client {
 			return fmt.Errorf("tumblr web redirect URL is invalid")
 		}
 		if !isAllowedBootstrapRedirectURL(req.URL, webBaseURL) {
-			return fmt.Errorf("tumblr web redirect URL is not allowed")
+			return &ResponseShapeError{
+				Message:  "tumblr web redirect URL is not allowed",
+				URLShape: sanitizeURLShape(req.URL.String()),
+			}
 		}
 		if existingCheckRedirect != nil {
 			return existingCheckRedirect(req, via)
@@ -840,9 +856,9 @@ func (c *Client) CurrentUser(ctx context.Context) (*UserInfoResponse, error) {
 	return &response, nil
 }
 
-func readBootstrapErrorBody(body io.Reader) string {
+func readBootstrapError(body io.Reader) (string, []string) {
 	data, _ := io.ReadAll(io.LimitReader(body, maxBootstrapErrorBodyBytes))
-	return safeErrorBody(data)
+	return safeErrorBody(data), jsonBodyShape(data, 4)
 }
 
 func (c *Client) Logout(ctx context.Context) error {
@@ -1231,6 +1247,9 @@ func validateSendResponseConversation(response *SendMessageResponse, expectedCon
 	}
 	conversationID, err := requireIdentifierValue(response.Conversation.ID, "send response conversation ID")
 	if err != nil {
+		if len(response.RawShape) > 0 {
+			return &ResponseShapeError{Message: err.Error(), ResponseShape: response.RawShape}
+		}
 		return err
 	}
 	if expectedConversationID != "" && conversationID != expectedConversationID {
@@ -1675,17 +1694,32 @@ func (c *Client) doOnceWithRedirectPolicy(ctx context.Context, method, path stri
 	}
 	if len(responseBody) > 0 {
 		if err = json.Unmarshal(responseBody, &envelope); err != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			return fmt.Errorf("failed to parse Tumblr API envelope: %w", err)
+			return &ResponseShapeError{
+				Message:         "failed to parse Tumblr API envelope",
+				Cause:           err,
+				ResponseShape:   shape.JSON(responseBody, 4),
+				ResponseHeaders: shape.Keys(resp.Header),
+			}
 		}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		errorCode := strings.TrimSpace(envelope.ErrorCode)
+		var responseShape, responseHeaders []string
+		if (len(envelope.Errors) == 0 && resp.StatusCode != http.StatusNotFound) || !isKnownLoginErrorCode(errorCode) {
+			responseShape = jsonBodyShape(responseBody, 4)
+		}
+		if len(envelope.Errors) == 0 && resp.StatusCode != http.StatusNotFound {
+			responseHeaders = shape.Keys(resp.Header)
+		}
 		apiErr := &Error{
 			StatusCode:      resp.StatusCode,
 			Status:          safeErrorDetail(resp.Status),
 			Errors:          safeAPIErrors(envelope.Errors),
 			Body:            safeErrorBody(responseBody),
-			ErrorCode:       strings.TrimSpace(envelope.ErrorCode),
+			ErrorCode:       errorCode,
 			CaptchaRequired: envelope.CaptchaRequired,
+			ResponseShape:   responseShape,
+			ResponseHeaders: responseHeaders,
 			requestCSRF:     requestCSRF,
 			responseCSRF:    csrf,
 		}
@@ -1693,13 +1727,23 @@ func (c *Client) doOnceWithRedirectPolicy(ctx context.Context, method, path stri
 		return apiErr
 	}
 	if envelope.Meta.Status != 0 && (envelope.Meta.Status < 200 || envelope.Meta.Status >= 300) {
+		errorCode := strings.TrimSpace(envelope.ErrorCode)
+		var responseShape, responseHeaders []string
+		if (len(envelope.Errors) == 0 && envelope.Meta.Status != http.StatusNotFound) || !isKnownLoginErrorCode(errorCode) {
+			responseShape = jsonBodyShape(responseBody, 4)
+		}
+		if len(envelope.Errors) == 0 && envelope.Meta.Status != http.StatusNotFound {
+			responseHeaders = shape.Keys(resp.Header)
+		}
 		apiErr := &Error{
 			StatusCode:      envelope.Meta.Status,
 			Status:          safeAPIMetaStatus(envelope.Meta.Status, envelope.Meta.Msg),
 			Errors:          safeAPIErrors(envelope.Errors),
 			Body:            safeErrorBody(responseBody),
-			ErrorCode:       strings.TrimSpace(envelope.ErrorCode),
+			ErrorCode:       errorCode,
 			CaptchaRequired: envelope.CaptchaRequired,
+			ResponseShape:   responseShape,
+			ResponseHeaders: responseHeaders,
 			requestCSRF:     requestCSRF,
 			responseCSRF:    csrf,
 		}
@@ -1713,10 +1757,22 @@ func (c *Client) doOnceWithRedirectPolicy(ctx context.Context, method, path stri
 		return nil
 	}
 	if len(envelope.Response) == 0 || bytes.Equal(bytes.TrimSpace(envelope.Response), []byte("null")) {
-		return fmt.Errorf("tumblr api response is missing response data")
+		return &ResponseShapeError{
+			Message:         "tumblr api response is missing response data",
+			ResponseShape:   shape.JSON(responseBody, 4),
+			ResponseHeaders: shape.Keys(resp.Header),
+		}
 	}
 	if err = json.Unmarshal(envelope.Response, out); err != nil {
-		return fmt.Errorf("failed to parse Tumblr response: %w", err)
+		var shapeErr *ResponseShapeError
+		if errors.As(err, &shapeErr) {
+			return fmt.Errorf("failed to parse Tumblr response: %w", err)
+		}
+		return &ResponseShapeError{
+			Message:       "failed to parse Tumblr response",
+			Cause:         err,
+			ResponseShape: shape.JSON(envelope.Response, 6),
+		}
 	}
 	return nil
 }
@@ -1760,7 +1816,10 @@ func (c *Client) apiHTTPClient(apiBaseURL string) *http.Client {
 			return fmt.Errorf("tumblr API redirect URL is invalid")
 		}
 		if !isAllowedAPIRedirectURL(req.URL, apiBaseURL) {
-			return fmt.Errorf("tumblr API redirect URL is not allowed")
+			return &ResponseShapeError{
+				Message:  "tumblr API redirect URL is not allowed",
+				URLShape: sanitizeURLShape(req.URL.String()),
+			}
 		}
 		if existingCheckRedirect != nil {
 			return existingCheckRedirect(req, via)

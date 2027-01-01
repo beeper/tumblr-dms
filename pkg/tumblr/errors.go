@@ -1,6 +1,7 @@
 package tumblr
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"net/http"
@@ -8,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+
+	"go.mau.fi/util/shape"
 )
 
 const (
@@ -44,6 +47,8 @@ type Error struct {
 	Body            string
 	ErrorCode       string
 	CaptchaRequired bool
+	ResponseShape   []string
+	ResponseHeaders []string
 	requestCSRF     string
 	responseCSRF    string
 	csrfRotated     bool
@@ -222,12 +227,166 @@ func ErrorBody(err error) string {
 }
 
 type BootstrapError struct {
-	StatusCode int
-	Message    string
-	Body       string
-	Auth       bool
-	Incomplete bool
-	cause      error
+	StatusCode      int
+	Message         string
+	Body            string
+	Auth            bool
+	Incomplete      bool
+	URLShape        string
+	ResponseShape   []string
+	ResponseHeaders []string
+	cause           error
+}
+
+type ResponseShapeError struct {
+	Message         string
+	Cause           error
+	ResponseShape   []string
+	ResponseHeaders []string
+	URLShape        string
+	KeyNames        []string
+}
+
+func (e *ResponseShapeError) Error() string {
+	if e == nil {
+		return "tumblr response shape error"
+	}
+	if e.Cause != nil {
+		return fmt.Sprintf("%s: %v", e.Message, e.Cause)
+	}
+	return e.Message
+}
+
+func (e *ResponseShapeError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Cause
+}
+
+func ErrorShape(err error) []string {
+	var sendErr *MessageSendError
+	if errors.As(err, &sendErr) && sendErr.authRefreshError != nil {
+		return ErrorShape(sendErr.authRefreshError)
+	}
+	var shapeErr *ResponseShapeError
+	if errors.As(err, &shapeErr) && len(shapeErr.ResponseShape) > 0 {
+		return shapeErr.ResponseShape
+	}
+	var bootstrapErr *BootstrapError
+	if errors.As(err, &bootstrapErr) && len(bootstrapErr.ResponseShape) > 0 {
+		return bootstrapErr.ResponseShape
+	}
+	var mediaErr *MediaDownloadError
+	if errors.As(err, &mediaErr) && len(mediaErr.ResponseShape) > 0 {
+		return mediaErr.ResponseShape
+	}
+	var apiErr *Error
+	if errors.As(err, &apiErr) && len(apiErr.ResponseShape) > 0 {
+		return apiErr.ResponseShape
+	}
+	return nil
+}
+
+func ErrorHeaders(err error) []string {
+	var sendErr *MessageSendError
+	if errors.As(err, &sendErr) && sendErr.authRefreshError != nil {
+		return ErrorHeaders(sendErr.authRefreshError)
+	}
+	var shapeErr *ResponseShapeError
+	if errors.As(err, &shapeErr) && len(shapeErr.ResponseHeaders) > 0 {
+		return shapeErr.ResponseHeaders
+	}
+	var bootstrapErr *BootstrapError
+	if errors.As(err, &bootstrapErr) && len(bootstrapErr.ResponseHeaders) > 0 {
+		return bootstrapErr.ResponseHeaders
+	}
+	var mediaErr *MediaDownloadError
+	if errors.As(err, &mediaErr) && len(mediaErr.ResponseHeaders) > 0 {
+		return mediaErr.ResponseHeaders
+	}
+	var apiErr *Error
+	if errors.As(err, &apiErr) && len(apiErr.Errors) == 0 && len(apiErr.ResponseHeaders) > 0 {
+		return apiErr.ResponseHeaders
+	}
+	return nil
+}
+
+func ErrorURLShape(err error) string {
+	var sendErr *MessageSendError
+	if errors.As(err, &sendErr) && sendErr.authRefreshError != nil {
+		return ErrorURLShape(sendErr.authRefreshError)
+	}
+	var shapeErr *ResponseShapeError
+	if errors.As(err, &shapeErr) && shapeErr.URLShape != "" {
+		return shapeErr.URLShape
+	}
+	var bootstrapErr *BootstrapError
+	if errors.As(err, &bootstrapErr) && bootstrapErr.URLShape != "" {
+		return bootstrapErr.URLShape
+	}
+	var mediaErr *MediaDownloadError
+	if errors.As(err, &mediaErr) && mediaErr.URLShape != "" {
+		return mediaErr.URLShape
+	}
+	return ""
+}
+
+func ErrorKeyNames(err error) []string {
+	var sendErr *MessageSendError
+	if errors.As(err, &sendErr) && sendErr.authRefreshError != nil {
+		return ErrorKeyNames(sendErr.authRefreshError)
+	}
+	var shapeErr *ResponseShapeError
+	if errors.As(err, &shapeErr) && len(shapeErr.KeyNames) > 0 {
+		return shapeErr.KeyNames
+	}
+	return nil
+}
+
+func HasDriftErrorShape(err error) bool {
+	var sendErr *MessageSendError
+	if errors.As(err, &sendErr) && sendErr.authRefreshError != nil {
+		return HasDriftErrorShape(sendErr.authRefreshError)
+	}
+	var shapeErr *ResponseShapeError
+	if errors.As(err, &shapeErr) {
+		return true
+	}
+	var bootstrapErr *BootstrapError
+	if errors.As(err, &bootstrapErr) && bootstrapErr.URLShape != "" {
+		return true
+	}
+	var mediaErr *MediaDownloadError
+	if errors.As(err, &mediaErr) && (mediaErr.URLShape != "" || len(mediaErr.ResponseShape) > 0) {
+		return true
+	}
+	return false
+}
+
+func isKnownLoginErrorCode(code string) bool {
+	switch code {
+	case "", "captcha_invalid", "tfa_invalid", "password_reset":
+		return true
+	default:
+		return false
+	}
+}
+
+func nonEmptyObjectShape(data []byte, maxDepth int) []string {
+	s := shape.JSON(data, maxDepth)
+	if len(s) == 0 || (len(s) == 1 && s[0] == "object") {
+		return nil
+	}
+	return s
+}
+
+func jsonBodyShape(data []byte, maxDepth int) []string {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || (trimmed[0] != '{' && trimmed[0] != '[') {
+		return nil
+	}
+	return shape.JSON(trimmed, maxDepth)
 }
 
 func (e *BootstrapError) Error() string {

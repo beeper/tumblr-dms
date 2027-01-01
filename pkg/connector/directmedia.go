@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/rs/zerolog"
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/networkid"
@@ -92,6 +93,9 @@ func (tc *TumblrConnector) Download(ctx context.Context, mediaID networkid.Media
 		return nil, err
 	}
 	image, err := tc.directMediaClient.DownloadImage(ctx, rawURL, tc.maxFileSize.Load())
+	if err != nil {
+		logTumblrDriftError(zerolog.Ctx(ctx), err, "Failed to download Tumblr direct media")
+	}
 	var downloadErr *tumblr.MediaDownloadError
 	if errors.As(err, &downloadErr) {
 		switch {

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"go.mau.fi/util/shape"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
@@ -87,10 +88,18 @@ func (tc *TumblrClient) FetchMessages(ctx context.Context, params bridgev2.Fetch
 	}
 	resp, err := client.GetConversationBefore(ctx, meta.SelectedBlogName, conversationID, count, cursor)
 	if err != nil {
-		return nil, tc.handleRemoteError(err)
+		err = tc.handleRemoteError(err)
+		logTumblrDriftError(tc.log(), err, "Failed to fetch Tumblr conversation history for backfill")
+		return nil, err
 	}
 	if err = validateConversationHistoryResponse(conversationID, resp); err != nil {
+		logTumblrDriftError(tc.log(), err, "Tumblr conversation history response had an unexpected shape")
 		return nil, err
+	}
+	if resp.Conversation != nil && len(resp.Conversation.Messages.UnknownShape) > 0 {
+		if log := tc.log(); log != nil {
+			log.Warn().Strs("response_shape", resp.Conversation.Messages.UnknownShape).Msg("Tumblr conversation messages page had an unrecognized shape")
+		}
 	}
 	backfill, err := tc.backfillResponseFromMessages(ctx, params.Portal, resp.Messages, false)
 	if err != nil {
@@ -98,6 +107,7 @@ func (tc *TumblrClient) FetchMessages(ctx context.Context, params bridgev2.Fetch
 	}
 	nextBefore, err := resp.NextBefore()
 	if err != nil {
+		logTumblrDriftError(tc.log(), err, "Tumblr conversation history pagination link was invalid")
 		return nil, err
 	}
 	if nextBefore = strings.TrimSpace(nextBefore); nextBefore != "" {
@@ -113,15 +123,22 @@ func validateConversationHistoryResponse(conversationID string, resp *tumblr.Con
 		return fmt.Errorf("conversation history response is missing")
 	}
 	if resp.Conversation == nil {
-		return fmt.Errorf("conversation history response did not include conversation metadata")
+		return conversationHistoryShapeError("conversation history response did not include conversation metadata", resp.RawShape)
 	}
 	if !validRemoteID(resp.Conversation.ID) {
-		return fmt.Errorf("conversation history response did not include a valid conversation ID")
+		return conversationHistoryShapeError("conversation history response did not include a valid conversation ID", resp.RawShape)
 	}
 	if resp.Conversation.ID != conversationID {
 		return fmt.Errorf("conversation history response ID did not match requested conversation")
 	}
 	return nil
+}
+
+func conversationHistoryShapeError(message string, rawShape []string) error {
+	if len(rawShape) > 0 {
+		return &tumblr.ResponseShapeError{Message: message, ResponseShape: rawShape}
+	}
+	return fmt.Errorf("%s", message)
 }
 
 func (tc *TumblrClient) backfillLimit(requested int) int {
@@ -151,6 +168,13 @@ func (tc *TumblrClient) backfillResponseFromMessagesWithFallbackAndLimit(ctx con
 	seenIDs := make(map[string]struct{}, len(messages))
 	for _, message := range messages {
 		if !validRemoteID(message.ID) {
+			if log := tc.log(); log != nil {
+				if evt := log.Warn(); evt.Enabled() {
+					evt.Str("message_type", logMessageType(message.Type)).
+						Strs("payload_shape", shape.JSON(message.Raw, 4)).
+						Msg("Skipping Tumblr message without a valid ID")
+				}
+			}
 			continue
 		}
 		if _, ok := seenIDs[message.ID]; ok {
